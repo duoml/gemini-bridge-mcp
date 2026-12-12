@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body { width: 320px; font-family: system-ui, sans-serif; padding: 12px; font-size: 13px; }
+    label { display: block; margin-top: 8px; font-weight: 600; }
+    input { width: 100%; box-sizing: border-box; padding: 6px; margin-top: 4px; font-family: monospace; }
+    button { margin-top: 10px; padding: 6px 12px; cursor: pointer; }
+    .status { padding: 6px 8px; border-radius: 4px; background: #f3f4f6; margin-bottom: 8px; }
+    .mono { font-family: monospace; word-break: break-all; font-size: 12px; color: #374151; }
+  </style>
+</head>
+<body>
+  <div class="status">连接状态：<strong id="state">检查中...</strong></div>
+  <div>Extension ID（可选填入 config.json 做白名单绑定）：</div>
+  <div class="mono" id="extId">-</div>
+
+  <label for="hubWsUrl">Hub WebSocket 地址</label>
+  <input id="hubWsUrl" type="text" value="ws://127.0.0.1:19222/ws" />
+
+  <label for="token">本地 Token（来自 ~/.gemini-bridge/auth.json）</label>
+  <input id="token" type="password" placeholder="粘贴 64 位 hex token" />
+
+  <button id="saveBtn">保存并重连</button>
+  <div id="tip" style="margin-top: 6px; color: #059669;"></div>
+  <script src="popup.js"></script>
+</body>
+</html>
