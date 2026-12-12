@@ -1,34 +1,25 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import { WebSocketServer, WebSocket, RawData } from "ws";
-import { runApiFallback } from "./api-fallback.js";
 import { getOrCreateToken, loadConfig, loadSelectors } from "./config.js";
-
-type ChannelMode = "auto" | "web" | "api";
 
 interface JobRequest {
   prompt: string;
   bundleName?: string;
   bundleText?: string;
   conversationUrl?: string;
-  channel?: ChannelMode;
-  model?: string;
   waitSeconds?: number;
 }
 
 interface JobRecord {
   id: string;
   status: "queued" | "running" | "completed" | "failed";
-  requestedChannel: ChannelMode;
-  usedChannel?: "web" | "api";
   prompt: string;
   bundleName?: string;
   bundleText?: string;
   conversationUrl?: string;
-  model?: string;
   markdown?: string;
   error?: string;
-  fallbackReason?: string;
   createdAt: number;
   updatedAt: number;
   waiters: Array<() => void>;
@@ -101,11 +92,9 @@ function serializeJob(job: JobRecord) {
   return {
     jobId: job.id,
     status: job.status,
-    usedChannel: job.usedChannel,
     markdown: job.markdown,
     conversationUrl: job.conversationUrl,
     error: job.error,
-    fallbackReason: job.fallbackReason,
   };
 }
 
@@ -152,56 +141,19 @@ async function processQueue(): Promise<void> {
       job.updatedAt = Date.now();
 
       const freshCfg = loadConfig();
-      const apiKey = process.env.GEMINI_API_KEY || freshCfg.apiKey;
-      const apiModel = job.model || freshCfg.defaultApiModel;
-
-      const tryApi = async (fallbackReason?: string) => {
-        if (!apiKey) {
-          throw new Error(
-            fallbackReason
-              ? `${fallbackReason}；且未配置 GEMINI_API_KEY 无法自动降级`
-              : "未配置 GEMINI_API_KEY（环境变量或 ~/.gemini-bridge/config.json）"
-          );
-        }
-        const markdown = await runApiFallback({
-          apiKey,
-          model: apiModel,
-          prompt: job.prompt,
-          bundleText: job.bundleText,
-        });
-        job.usedChannel = "api";
-        job.markdown = markdown;
-        job.fallbackReason = fallbackReason;
-        job.status = "completed";
-      };
+      const elapsed = Date.now() - lastWebFinishAt;
+      if (elapsed < freshCfg.minIntervalMs) {
+        await new Promise((r) => setTimeout(r, freshCfg.minIntervalMs - elapsed));
+      }
 
       try {
-        if (job.requestedChannel === "api") {
-          await tryApi();
-        } else {
-          // 强制最小请求间隔，降低网页端风控触发概率
-          const elapsed = Date.now() - lastWebFinishAt;
-          if (elapsed < freshCfg.minIntervalMs) {
-            await new Promise((r) => setTimeout(r, freshCfg.minIntervalMs - elapsed));
-          }
-          try {
-            const res = await dispatchToExtension(job);
-            lastWebFinishAt = Date.now();
-            job.usedChannel = "web";
-            job.markdown = res.markdown;
-            job.conversationUrl = res.conversationUrl || job.conversationUrl;
-            job.status = "completed";
-          } catch (webErr) {
-            lastWebFinishAt = Date.now();
-            const msg = webErr instanceof Error ? webErr.message : String(webErr);
-            if (job.requestedChannel === "auto" && apiKey) {
-              await tryApi(`Web 通道失败已自动降级 API（${msg}）`);
-            } else {
-              throw new Error(msg);
-            }
-          }
-        }
+        const res = await dispatchToExtension(job);
+        lastWebFinishAt = Date.now();
+        job.markdown = res.markdown;
+        job.conversationUrl = res.conversationUrl || job.conversationUrl;
+        job.status = "completed";
       } catch (err) {
+        lastWebFinishAt = Date.now();
         job.status = "failed";
         job.error = err instanceof Error ? err.message : String(err);
       } finally {
@@ -242,13 +194,11 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://127.0.0.1:${config.port}`);
 
   if (req.method === "GET" && url.pathname === "/health") {
-    const freshCfg = loadConfig();
     sendJson(res, 200, {
       ok: true,
       pid: process.pid,
       port: config.port,
       extensionConnected: Boolean(extSocket && extSocket.readyState === WebSocket.OPEN),
-      apiFallbackReady: Boolean(process.env.GEMINI_API_KEY || freshCfg.apiKey),
       queueLength: queue.length,
     });
     return;
@@ -270,12 +220,10 @@ const server = http.createServer(async (req, res) => {
       const job: JobRecord = {
         id: crypto.randomUUID(),
         status: "queued",
-        requestedChannel: body.channel || "auto",
         prompt: body.prompt,
         bundleName: body.bundleName,
         bundleText: body.bundleText,
         conversationUrl: body.conversationUrl,
-        model: body.model,
         createdAt: Date.now(),
         updatedAt: Date.now(),
         waiters: [],
@@ -285,7 +233,6 @@ const server = http.createServer(async (req, res) => {
       queue.push(job.id);
       void processQueue();
 
-      // 超过 200 条历史记录时清理最旧的已结束任务
       if (jobs.size > 200) {
         for (const [oldId, oldJob] of jobs) {
           if (oldJob.status === "completed" || oldJob.status === "failed") {
@@ -388,7 +335,6 @@ wss.on("connection", (ws) => {
 });
 
 server.on("error", (err: NodeJS.ErrnoException) => {
-  // 多窗口并发自启 Hub 时，后抢占端口的实例直接安静退出
   if (err.code === "EADDRINUSE") {
     process.exit(0);
   }

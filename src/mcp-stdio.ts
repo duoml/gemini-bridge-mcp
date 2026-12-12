@@ -97,18 +97,16 @@ function formatJobOutput(data: Record<string, unknown>, extraNote?: string): str
   const status = String(data.status || "unknown");
   if (status === "completed") {
     const header = [
-      `[channel: ${data.usedChannel || "unknown"}]`,
       data.conversationUrl ? `[conversation_url: ${data.conversationUrl}]` : "",
-      data.fallbackReason ? `[note: ${data.fallbackReason}]` : "",
       extraNote || "",
     ]
       .filter(Boolean)
       .join("\n");
-    return `${header}\n\n${String(data.markdown || "")}`;
+    return header ? `${header}\n\n${String(data.markdown || "")}` : String(data.markdown || "");
   }
   if (status === "queued" || status === "running") {
     return [
-      `任务仍在后台执行（status: ${status}）。`,
+      `任务仍在 Gemini 网页端执行（status: ${status}）。`,
       `请调用 gemini_poll(job_id="${data.jobId}") 继续获取结果。`,
     ].join("\n");
   }
@@ -117,21 +115,19 @@ function formatJobOutput(data: Record<string, unknown>, extraNote?: string): str
 
 const server = new McpServer({
   name: "gemini-bridge",
-  version: "0.1.0",
+  version: "0.2.0",
 });
 
 server.tool(
   "gemini_ask",
-  "将复杂架构设计、代码分析或长文档推理外包给 Gemini（默认优先走网页端订阅额度，失败自动降级到 Gemini API）。",
+  "调用 Gemini 网页端进行深度思考、架构设计、多文件代码分析或长文档推理。",
   {
-    prompt: z.string().min(1).describe("发给 Gemini 的完整任务指令"),
-    files: z.array(z.string()).optional().describe("可选：需要自动打包上传的本地文件或目录绝对路径列表"),
+    prompt: z.string().min(1).describe("发给 Gemini 网页端的完整任务指令"),
+    files: z.array(z.string()).optional().describe("可选：需要由本地 MCP 自动打包上传的文件或目录绝对路径列表"),
     conversation_url: z.string().url().optional().describe("可选：续接上一次 Gemini 网页端对话线程的 URL"),
-    channel: z.enum(["auto", "web", "api"]).default("auto").describe("路由通道：auto（优先网页端，故障降级 API）、web、api"),
-    model: z.string().optional().describe("仅 API 通道生效的模型名称"),
-    wait_seconds: z.number().int().min(5).max(60).default(45).describe("同步等待秒数，超时转为异步 job_id"),
+    wait_seconds: z.number().int().min(5).max(60).default(45).describe("同步等待秒数，超时返回 job_id 供轮询"),
   },
-  async ({ prompt, files, conversation_url, channel, model, wait_seconds }) => {
+  async ({ prompt, files, conversation_url, wait_seconds }) => {
     await ensureHubRunning();
 
     let bundleText: string | undefined;
@@ -147,8 +143,6 @@ server.tool(
       bundleName: "context-bundle.md",
       bundleText,
       conversationUrl: conversation_url,
-      channel,
-      model,
       waitSeconds: wait_seconds,
     });
 
@@ -160,16 +154,15 @@ server.tool(
 
 server.tool(
   "gemini_review",
-  "采集指定 Git 仓库的本地 diff（可附带参考文件），发送给 Gemini 进行代码审查。",
+  "采集指定 Git 仓库的本地 diff（可附带参考文件），发送给 Gemini 网页端进行深度代码审查。",
   {
     repo_path: z.string().min(1).describe("Git 仓库本地绝对路径"),
     diff_range: z.string().optional().describe("可选 git diff 范围（例如 main...HEAD），默认对比 HEAD"),
     focus: z.string().default("请重点检查逻辑缺陷、边界条件、性能风险与并发安全问题。").describe("审查侧重点"),
     extra_files: z.array(z.string()).optional().describe("可选：补充上下文文件或目录路径"),
     conversation_url: z.string().url().optional().describe("可选：复用已有方案讨论线程的 URL"),
-    channel: z.enum(["auto", "web", "api"]).default("auto"),
   },
-  async ({ repo_path, diff_range, focus, extra_files, conversation_url, channel }) => {
+  async ({ repo_path, diff_range, focus, extra_files, conversation_url }) => {
     await ensureHubRunning();
 
     const diff = collectGitDiff(repo_path, diff_range);
@@ -187,7 +180,6 @@ server.tool(
       bundleName: "git-diff-review.md",
       bundleText,
       conversationUrl: conversation_url,
-      channel,
       waitSeconds: 45,
     });
 
@@ -199,7 +191,7 @@ server.tool(
 
 server.tool(
   "gemini_poll",
-  "轮询获取长耗时异步任务（如网页端深度思考模式）的最终结果。",
+  "轮询获取 Gemini 网页端长耗时深度思考任务的最终结果。",
   {
     job_id: z.string().min(1).describe("gemini_ask 或 gemini_review 返回的 job_id"),
     wait_seconds: z.number().int().min(1).max(60).default(30),
@@ -215,7 +207,7 @@ server.tool(
 
 server.tool(
   "gemini_health",
-  "检查本地 Hub、Chrome 扩展 WebSocket 连接状态以及 Gemini API 兜底通道是否就绪。",
+  "检查本地 Hub 与 Chrome 扩展 WebSocket 连接状态。",
   {},
   async () => {
     await ensureHubRunning();

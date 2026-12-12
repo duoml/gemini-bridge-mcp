@@ -12,8 +12,6 @@ export interface BridgeConfig {
   port: number;
   allowedExtensionIds: string[];
   minIntervalMs: number;
-  apiKey?: string;
-  defaultApiModel: string;
 }
 
 export interface SelectorsConfig {
@@ -29,10 +27,8 @@ const DEFAULT_CONFIG: BridgeConfig = {
   port: 19222,
   allowedExtensionIds: [],
   minIntervalMs: 3000,
-  defaultApiModel: "gemini-2.5-pro",
 };
 
-// 按常见语义属性与 Gemini 网页结构提供多组回退选择器；若网页改版，直接改 ~/.gemini-bridge/selectors.json
 export const DEFAULT_SELECTORS: SelectorsConfig = {
   textbox: [
     "rich-textarea div.ql-editor[contenteditable='true']",
@@ -78,7 +74,6 @@ export function loadConfig(): BridgeConfig {
       ...DEFAULT_CONFIG,
       ...raw,
       port: Number(process.env.GEMINI_BRIDGE_PORT || raw.port || DEFAULT_CONFIG.port),
-      apiKey: process.env.GEMINI_API_KEY || raw.apiKey,
     };
   } catch {
     return { ...DEFAULT_CONFIG };
