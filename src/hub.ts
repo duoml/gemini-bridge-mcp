@@ -1,26 +1,43 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import { WebSocketServer, WebSocket, RawData } from "ws";
-import { getOrCreateToken, loadConfig, loadSelectors } from "./config.js";
+import { getOrCreateToken, loadConfig, loadSelectors, ModelMode } from "./config.js";
 
 interface JobRequest {
   prompt: string;
   bundleName?: string;
   bundleText?: string;
   conversationUrl?: string;
+  mode?: ModelMode;
   waitSeconds?: number;
+  timeoutSeconds?: number;
+}
+
+interface CancelRequest {
+  jobId?: string;
+  clearQueue?: boolean;
+}
+
+interface CancelAck {
+  stopClicked: boolean;
+  note?: string;
 }
 
 interface JobRecord {
   id: string;
-  status: "queued" | "running" | "completed" | "failed";
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  requestedMode: ModelMode;
+  activeMode?: string;
+  phase?: string;
   prompt: string;
   bundleName?: string;
   bundleText?: string;
   conversationUrl?: string;
+  timeoutMs: number;
   markdown?: string;
   error?: string;
   createdAt: number;
+  startedAt?: number;
   updatedAt: number;
   waiters: Array<() => void>;
 }
@@ -32,14 +49,21 @@ const queue: string[] = [];
 
 let extSocket: WebSocket | null = null;
 let processingQueue = false;
+let currentRunningJobId: string | null = null;
 let lastWebFinishAt = 0;
 
 interface PendingWsTask {
-  resolve: (data: { markdown: string; conversationUrl?: string }) => void;
+  resolve: (data: { markdown: string; conversationUrl?: string; activeMode?: string }) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
 }
 const pendingWsTasks = new Map<string, PendingWsTask>();
+
+interface PendingCancelAck {
+  resolve: (ack: CancelAck) => void;
+  timer: NodeJS.Timeout;
+}
+const pendingCancelAcks = new Map<string, PendingCancelAck>();
 
 function safeEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a);
@@ -71,7 +95,7 @@ function notifyWaiters(job: JobRecord): void {
 }
 
 function waitForJob(job: JobRecord, waitSeconds: number): Promise<void> {
-  if (job.status === "completed" || job.status === "failed") {
+  if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
     return Promise.resolve();
   }
   return new Promise((resolve) => {
@@ -92,23 +116,32 @@ function serializeJob(job: JobRecord) {
   return {
     jobId: job.id,
     status: job.status,
+    requestedMode: job.requestedMode,
+    activeMode: job.activeMode,
+    phase: job.phase,
+    elapsedSeconds: job.startedAt ? Math.floor((Date.now() - job.startedAt) / 1000) : 0,
     markdown: job.markdown,
     conversationUrl: job.conversationUrl,
     error: job.error,
   };
 }
 
-function dispatchToExtension(job: JobRecord): Promise<{ markdown: string; conversationUrl?: string }> {
+function dispatchToExtension(
+  job: JobRecord
+): Promise<{ markdown: string; conversationUrl?: string; activeMode?: string }> {
   return new Promise((resolve, reject) => {
     if (!extSocket || extSocket.readyState !== WebSocket.OPEN) {
       reject(new Error("EXTENSION_OFFLINE: Chrome 扩展未连接到本地 Hub"));
       return;
     }
 
+    const hubTimeoutMs = job.timeoutMs + 20_000;
     const timer = setTimeout(() => {
       pendingWsTasks.delete(job.id);
-      reject(new Error("WEB_TIMEOUT: Gemini 网页端响应超时（超过 300 秒）"));
-    }, 300_000);
+      reject(
+        new Error(`WEB_TIMEOUT: Gemini 网页端响应超时（超过 ${Math.round(job.timeoutMs / 1000)} 秒）`)
+      );
+    }, hubTimeoutMs);
 
     pendingWsTasks.set(job.id, { resolve, reject, timer });
 
@@ -120,11 +153,111 @@ function dispatchToExtension(job: JobRecord): Promise<{ markdown: string; conver
         bundleName: job.bundleName,
         bundleText: job.bundleText,
         conversationUrl: job.conversationUrl,
+        mode: job.requestedMode,
         selectors: loadSelectors(),
-        timeoutMs: 280_000,
+        timeoutMs: job.timeoutMs,
       })
     );
   });
+}
+
+function requestExtensionCancel(jobId: string): Promise<CancelAck> {
+  return new Promise((resolve) => {
+    if (!extSocket || extSocket.readyState !== WebSocket.OPEN) {
+      resolve({ stopClicked: false, note: "EXTENSION_OFFLINE" });
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      pendingCancelAcks.delete(jobId);
+      resolve({ stopClicked: false, note: "CANCEL_ACK_TIMEOUT" });
+    }, 4000);
+
+    pendingCancelAcks.set(jobId, { resolve, timer });
+
+    extSocket.send(
+      JSON.stringify({
+        type: "CANCEL_TASK",
+        jobId,
+        selectors: loadSelectors(),
+      })
+    );
+  });
+}
+
+async function cancelRunningJob(job: JobRecord): Promise<CancelAck> {
+  job.status = "cancelled";
+  job.phase = "cancelled";
+  job.error = "CANCELLED_BY_USER";
+  notifyWaiters(job);
+
+  // 先等扩展点击网页停止按钮并清理页面状态，再释放队列锁
+  const ack = await requestExtensionCancel(job.id);
+
+  const pending = pendingWsTasks.get(job.id);
+  if (pending) {
+    clearTimeout(pending.timer);
+    pendingWsTasks.delete(job.id);
+    pending.reject(new Error("CANCELLED_BY_USER"));
+  }
+  return ack;
+}
+
+async function handleCancelRequest(body: CancelRequest) {
+  const cancelledJobIds: string[] = [];
+  const skippedNotes: string[] = [];
+  let stopClicked = false;
+  let extensionNote: string | undefined;
+
+  // 1. 若要求清空队列，先排空排队任务，避免正在运行的任务释放后立刻被下一个任务顶上
+  if (body.clearQueue) {
+    while (queue.length > 0) {
+      const queuedId = queue.shift()!;
+      const qJob = jobs.get(queuedId);
+      if (qJob && qJob.status === "queued") {
+        qJob.status = "cancelled";
+        qJob.phase = "cancelled";
+        qJob.error = "CANCELLED_BY_USER";
+        notifyWaiters(qJob);
+        cancelledJobIds.push(queuedId);
+      }
+    }
+  }
+
+  // 2. 取消指定 jobId，或默认取消当前运行中的任务
+  const targetId = body.jobId || currentRunningJobId || undefined;
+  if (targetId) {
+    const job = jobs.get(targetId);
+    if (!job) {
+      skippedNotes.push(`未找到任务 ${targetId}`);
+    } else if (job.status === "queued") {
+      const idx = queue.indexOf(targetId);
+      if (idx >= 0) queue.splice(idx, 1);
+      job.status = "cancelled";
+      job.phase = "cancelled";
+      job.error = "CANCELLED_BY_USER";
+      notifyWaiters(job);
+      cancelledJobIds.push(targetId);
+    } else if (job.status === "running") {
+      const ack = await cancelRunningJob(job);
+      cancelledJobIds.push(targetId);
+      stopClicked = ack.stopClicked;
+      extensionNote = ack.note;
+    } else if (!cancelledJobIds.includes(targetId)) {
+      skippedNotes.push(`任务 ${targetId} 已处于终态（${job.status}）`);
+    }
+  } else if (cancelledJobIds.length === 0) {
+    skippedNotes.push("当前没有正在运行或排队的任务");
+  }
+
+  return {
+    ok: true,
+    cancelledJobIds,
+    stopClicked,
+    extensionNote,
+    remainingQueueLength: queue.length,
+    notes: skippedNotes,
+  };
 }
 
 async function processQueue(): Promise<void> {
@@ -135,9 +268,12 @@ async function processQueue(): Promise<void> {
     while (queue.length > 0) {
       const jobId = queue.shift()!;
       const job = jobs.get(jobId);
-      if (!job) continue;
+      if (!job || job.status !== "queued") continue;
 
+      currentRunningJobId = job.id;
       job.status = "running";
+      job.startedAt = Date.now();
+      job.phase = "dispatching";
       job.updatedAt = Date.now();
 
       const freshCfg = loadConfig();
@@ -146,21 +282,38 @@ async function processQueue(): Promise<void> {
         await new Promise((r) => setTimeout(r, freshCfg.minIntervalMs - elapsed));
       }
 
+      // 冷却期间可能已被用户取消
+      if (job.status !== "running") {
+        currentRunningJobId = null;
+        continue;
+      }
+
       try {
         const res = await dispatchToExtension(job);
         lastWebFinishAt = Date.now();
-        job.markdown = res.markdown;
-        job.conversationUrl = res.conversationUrl || job.conversationUrl;
-        job.status = "completed";
+        if (job.status === "running") {
+          job.markdown = res.markdown;
+          job.conversationUrl = res.conversationUrl || job.conversationUrl;
+          job.activeMode = res.activeMode || job.activeMode;
+          job.phase = "completed";
+          job.status = "completed";
+        }
       } catch (err) {
         lastWebFinishAt = Date.now();
-        job.status = "failed";
-        job.error = err instanceof Error ? err.message : String(err);
+        if (job.status === "running") {
+          job.phase = "failed";
+          job.status = "failed";
+          job.error = err instanceof Error ? err.message : String(err);
+        }
       } finally {
+        if (currentRunningJobId === job.id) {
+          currentRunningJobId = null;
+        }
         notifyWaiters(job);
       }
     }
   } finally {
+    currentRunningJobId = null;
     processingQueue = false;
   }
 }
@@ -194,18 +347,32 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url || "/", `http://127.0.0.1:${config.port}`);
 
   if (req.method === "GET" && url.pathname === "/health") {
+    const freshCfg = loadConfig();
     sendJson(res, 200, {
       ok: true,
       pid: process.pid,
       port: config.port,
       extensionConnected: Boolean(extSocket && extSocket.readyState === WebSocket.OPEN),
+      currentRunningJobId,
       queueLength: queue.length,
+      defaultTaskTimeoutSeconds: Math.round(freshCfg.taskTimeoutMs / 1000),
     });
     return;
   }
 
   if (!isValidBearer(req)) {
     sendJson(res, 401, { error: "Unauthorized" });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/jobs/cancel") {
+    try {
+      const body = await readJsonBody<CancelRequest>(req);
+      const result = await handleCancelRequest(body);
+      sendJson(res, 200, result);
+    } catch (err) {
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
     return;
   }
 
@@ -217,13 +384,21 @@ const server = http.createServer(async (req, res) => {
         return;
       }
 
+      const freshCfg = loadConfig();
+      const timeoutSec = body.timeoutSeconds
+        ? Math.min(Math.max(body.timeoutSeconds, 60), 1800)
+        : Math.round(freshCfg.taskTimeoutMs / 1000);
+
       const job: JobRecord = {
         id: crypto.randomUUID(),
         status: "queued",
+        requestedMode: body.mode || "current",
+        phase: "queued",
         prompt: body.prompt,
         bundleName: body.bundleName,
         bundleText: body.bundleText,
         conversationUrl: body.conversationUrl,
+        timeoutMs: timeoutSec * 1000,
         createdAt: Date.now(),
         updatedAt: Date.now(),
         waiters: [],
@@ -235,14 +410,18 @@ const server = http.createServer(async (req, res) => {
 
       if (jobs.size > 200) {
         for (const [oldId, oldJob] of jobs) {
-          if (oldJob.status === "completed" || oldJob.status === "failed") {
+          if (
+            oldJob.status === "completed" ||
+            oldJob.status === "failed" ||
+            oldJob.status === "cancelled"
+          ) {
             jobs.delete(oldId);
             if (jobs.size <= 150) break;
           }
         }
       }
 
-      await waitForJob(job, body.waitSeconds ?? 45);
+      await waitForJob(job, Math.min(Math.max(body.waitSeconds ?? 45, 5), 60));
       sendJson(res, 200, serializeJob(job));
     } catch (err) {
       sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
@@ -257,7 +436,7 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 404, { error: "Job not found" });
       return;
     }
-    const waitSec = Number(url.searchParams.get("wait") || "30");
+    const waitSec = Number(url.searchParams.get("wait") || "45");
     await waitForJob(job, Math.min(Math.max(waitSec, 1), 60));
     sendJson(res, 200, serializeJob(job));
     return;
@@ -295,13 +474,40 @@ wss.on("connection", (ws) => {
       const msg = JSON.parse(raw.toString("utf8")) as {
         type: string;
         jobId?: string;
+        phase?: string;
+        activeMode?: string;
         markdown?: string;
         conversationUrl?: string;
         error?: string;
+        stopClicked?: boolean;
+        note?: string;
       };
 
       if (msg.type === "ping") {
         ws.send(JSON.stringify({ type: "pong" }));
+        return;
+      }
+
+      if (msg.type === "CANCEL_ACK" && msg.jobId) {
+        const pendingAck = pendingCancelAcks.get(msg.jobId);
+        if (pendingAck) {
+          clearTimeout(pendingAck.timer);
+          pendingCancelAcks.delete(msg.jobId);
+          pendingAck.resolve({
+            stopClicked: Boolean(msg.stopClicked),
+            note: msg.note,
+          });
+        }
+        return;
+      }
+
+      if (msg.type === "TASK_PROGRESS" && msg.jobId) {
+        const job = jobs.get(msg.jobId);
+        if (job && job.status === "running") {
+          if (msg.phase) job.phase = msg.phase;
+          if (msg.activeMode) job.activeMode = msg.activeMode;
+          job.updatedAt = Date.now();
+        }
         return;
       }
 
@@ -316,6 +522,7 @@ wss.on("connection", (ws) => {
           pending.resolve({
             markdown: msg.markdown || "",
             conversationUrl: msg.conversationUrl,
+            activeMode: msg.activeMode,
           });
         }
       }
@@ -330,6 +537,11 @@ wss.on("connection", (ws) => {
       clearTimeout(pending.timer);
       pending.reject(new Error("EXTENSION_DISCONNECTED: 任务执行期间扩展连接中断"));
       pendingWsTasks.delete(jobId);
+    }
+    for (const [jobId, pendingAck] of pendingCancelAcks) {
+      clearTimeout(pendingAck.timer);
+      pendingAck.resolve({ stopClicked: false, note: "EXTENSION_DISCONNECTED" });
+      pendingCancelAcks.delete(jobId);
     }
   });
 });

@@ -1,6 +1,6 @@
 # Gemini Bridge MCP
 
-通过本地 MCP 服务把 Gemini 接入 Agent IDE（如 Antigravity），把架构设计、代码分析、长文档推理等任务交给 Gemini 完成。任务交给 Gemini 网页端处理，使用网页端的订阅额度。
+通过本地 MCP 服务把 Gemini 接入 Agent IDE（如 Antigravity），把架构设计、代码分析、长文档推理等任务交给 Gemini 完成。任务交给 Gemini 网页端处理，使用网页端的订阅额度，支持深度思考等长耗时任务，并且可以随时中止。
 
 ## 特性
 
@@ -22,11 +22,13 @@ mcp-stdio.js ──HTTP──▶ 本地 Hub（127.0.0.1:19222，FIFO 串行队�
 ```
 
 - 调用工具时，MCP 进程会先检测本地 Hub，Hub 未运行则在后台自动拉起。Hub 是单实例，多个客户端共用同一个。
-- 任务在 Hub 中排队，按先后顺序逐个交给扩展处理。
+- 任务在 Hub 中排队，按先后顺序逐个交给扩展处理。同一时间只有一个任务占用 Gemini 标签页。
 - 扩展复用或新建一个 Gemini 标签页，把本地文件打包成 Markdown 上传，填入提示词并发送，等回复结束后通过 Copy 按钮取出原生 Markdown。
-- 任务完成时，回复的开头带有 `[conversation_url: ...]`，可以把该 URL 作为 `conversation_url` 参数续接这段对话。
-- 扩展未连接或网页端出错时，任务直接失败并返回错误标识，常见错误见下文。
+- 执行过程中，扩展会定期上报任务阶段（例如准备标签页、思考中、生成中），`gemini_poll` 返回进度时带有当前阶段和已用时间。
+- 回复的开头会标注使用的模式、已用时间和对话 URL，其中对话 URL 可以作为 `conversation_url` 参数续接这段对话。
+- 网页端出错时，任务失败并返回错误标识，常见错误见下文。
 - 同步等待超过 `wait_seconds` 时，工具会先返回 `job_id`，之后用 `gemini_poll` 获取结果。
+- 任务执行过程中可以调用 `gemini_cancel` 中止。中止运行中的任务时，扩展会点击网页上的停止按钮，页面释放后队列中的下一个任务才会开始。
 
 ## 目录结构
 
@@ -39,7 +41,7 @@ gemini-bridge-mcp/
 │   ├── config.ts         # 跨平台配置目录、Token、选择器热加载
 │   ├── bundler.ts        # 目录打包、基础过滤、密钥脱敏、git diff 采集
 │   ├── hub.ts            # 单实例本地 Hub（HTTP + WS + FIFO 队列 + Job 管理）
-│   └── mcp-stdio.ts      # 薄 stdio MCP 入口（自动拉起/复用 Hub，暴露 4 个工具）
+│   └── mcp-stdio.ts      # 薄 stdio MCP 入口（自动拉起/复用 Hub，暴露 5 个工具）
 └── extension/
     ├── manifest.json
     ├── background.js     # WS 保活重连、专用标签页管理、MAIN 世界剪贴板拦截
@@ -72,7 +74,7 @@ cd gemini-bridge-mcp
 | 文件 | 内容 | 生成时机 |
 | --- | --- | --- |
 | `auth.json` | Hub 的访问 Token | 首次启动 Hub |
-| `config.json` | 端口、扩展白名单、请求间隔 | 首次启动 Hub |
+| `config.json` | 端口、扩展白名单、请求间隔、任务超时 | 首次启动 Hub |
 | `selectors.json` | Gemini 网页的 CSS 选择器 | 首次向扩展下发任务 |
 
 启动一次 Hub 并查看 Token。
@@ -143,6 +145,7 @@ Windows：
 
 1. 调用 `gemini_health`，确认 `ok: true`、`extensionConnected: true`。
 2. 调用 `gemini_ask`，传入项目里的 1 个文件，观察 Chrome 后台标签页自动完成上传与回复。
+3. 发送一个耗时较长的任务，在它返回 `job_id` 后调用 `gemini_cancel`，确认 Gemini 标签页的生成立即停止。再发送一个新任务，确认可以正常执行。
 
 ## 工具说明
 
@@ -150,8 +153,9 @@ Windows：
 | --- | --- |
 | `gemini_ask` | 把任务发给 Gemini，可以附带本地文件或目录作为上下文，也可以续接已有的网页对话 |
 | `gemini_review` | 采集 Git 仓库的 diff 交给 Gemini 做代码审查，可以附加参考文件 |
-| `gemini_poll` | 轮询尚未完成的任务，获取最终结果 |
-| `gemini_health` | 查看本地 Hub 和 Chrome 扩展的连接状态 |
+| `gemini_poll` | 查询任务的最新进度或最终结果 |
+| `gemini_cancel` | 中止正在网页端执行的任务，也可以同时取消队列中排队的任务 |
+| `gemini_health` | 查看本地 Hub、当前运行的任务、队列长度和 Chrome 扩展的连接状态 |
 
 ### gemini_ask
 
@@ -159,8 +163,12 @@ Windows：
 | --- | --- | --- |
 | `prompt` | 是 | 发给 Gemini 的完整任务指令 |
 | `files` | 否 | 需要打包上传的本地文件或目录，填绝对路径 |
+| `mode` | 否 | 网页端的模式：`current`（默认，保持当前模式）、`thinking`（深度思考）、`pro`（Pro 模式）、`fast`（快速模式） |
 | `conversation_url` | 否 | 要续接的 Gemini 网页对话 URL |
-| `wait_seconds` | 否 | 同步等待的秒数，范围 5–60，默认 45。超时后转为异步任务 |
+| `wait_seconds` | 否 | 本次同步等待的秒数，范围 5–60，默认 45。超时后转为异步任务 |
+| `timeout_seconds` | 否 | 任务的总超时上限，范围 60–1800，默认 900 秒（15 分钟） |
+
+`thinking`、`pro` 和 `fast` 三种模式需要先在 `~/.gemini-bridge/selectors.json` 中配置 Gemini 页面的模型切换控件，配置方法见下文的“selectors.json”一节。
 
 ### gemini_review
 
@@ -170,7 +178,9 @@ Windows：
 | `diff_range` | 否 | `git diff` 的范围，例如 `main...HEAD`，默认对比 `HEAD` |
 | `focus` | 否 | 审查侧重点，默认检查逻辑缺陷、边界条件、性能风险与并发安全问题 |
 | `extra_files` | 否 | 补充上下文的文件或目录 |
+| `mode` | 否 | 与 `gemini_ask` 相同 |
 | `conversation_url` | 否 | 要复用的讨论对话 URL |
+| `timeout_seconds` | 否 | 任务的总超时上限，范围 60–1800，默认 900 秒 |
 
 没有检测到 diff 时，`gemini_review` 会直接返回“未检测到 git diff 变更，无需审查”。
 
@@ -179,7 +189,16 @@ Windows：
 | 参数 | 必填 | 说明 |
 | --- | --- | --- |
 | `job_id` | 是 | `gemini_ask` 或 `gemini_review` 返回的任务 ID |
-| `wait_seconds` | 否 | 本次轮询等待的秒数，范围 1–60，默认 30 |
+| `wait_seconds` | 否 | 本次查询等待的秒数，范围 1–60，默认 45 |
+
+### gemini_cancel
+
+| 参数 | 必填 | 说明 |
+| --- | --- | --- |
+| `job_id` | 否 | 要取消的任务 ID。不传时，取消当前正在执行的任务 |
+| `clear_queue` | 否 | 设为 `true` 时，同时取消队列中所有等待执行的任务，默认 `false` |
+
+取消运行中的任务时，Hub 会先等扩展点击网页上的停止按钮，再处理队列中的下一个任务，避免下一个任务遇到还没有释放的页面。如果扩展在 4 秒内没有确认，任务同样会被标记为已取消，返回结果中会注明 `CANCEL_ACK_TIMEOUT`。
 
 ### gemini_health
 
@@ -189,7 +208,9 @@ Windows：
 | --- | --- |
 | `ok` | Hub 是否正常运行 |
 | `extensionConnected` | Chrome 扩展是否已连接到 Hub |
+| `currentRunningJobId` | 正在执行的任务 ID，没有时为 `null` |
 | `queueLength` | 正在排队等待的任务数 |
+| `defaultTaskTimeoutSeconds` | 任务的默认超时上限（秒） |
 
 ## 配置说明
 
@@ -201,7 +222,8 @@ Windows：
 {
   "port": 19222,
   "allowedExtensionIds": [],
-  "minIntervalMs": 3000
+  "minIntervalMs": 3000,
+  "taskTimeoutMs": 900000
 }
 ```
 
@@ -210,6 +232,9 @@ Windows：
 | `port` | Hub 的监听端口，只绑定 `127.0.0.1`。可以用环境变量 `GEMINI_BRIDGE_PORT` 覆盖，在 `config.json` 已存在时生效 |
 | `allowedExtensionIds` | 允许连接 Hub 的 Chrome 扩展 ID，留空表示不校验扩展 ID |
 | `minIntervalMs` | 两次网页请求之间的最小间隔，用于降低网页端风控的触发概率 |
+| `taskTimeoutMs` | 任务的默认超时上限（毫秒），默认 `900000`（15 分钟）。单个任务可以通过 `timeout_seconds` 参数覆盖 |
+
+已有的 `config.json` 中没有 `taskTimeoutMs` 时，会自动使用默认值。
 
 ### selectors.json
 
@@ -223,6 +248,12 @@ Windows：
 | `responseContainer` | 回复内容的容器 |
 | `copyButton` | 回复下方的 Copy 按钮 |
 | `fileInput` | 文件上传使用的 `input[type="file"]` |
+| `modelPickerButton` | 输入框附近的模型切换按钮 |
+| `modelKeywords` | 各模式在切换菜单中对应的匹配关键词，分为 `thinking`、`pro`、`fast` 三组 |
+| `modelOption` | 切换菜单中的选项 |
+| `thinkingIndicator` | 网页端处于思考状态时的指示元素 |
+
+`modelPickerButton`、`modelKeywords`、`modelOption` 和 `thinkingIndicator` 的默认值是空的。使用 `thinking`、`pro` 或 `fast` 模式之前，需要在 Gemini 页面打开 DevTools，查看对应控件的选择器并填写进去。`thinkingIndicator` 留空时，任务是否完成改为根据停止按钮判断。
 
 默认值定义在 `src/config.ts` 的 `DEFAULT_SELECTORS` 中。Hub 每次下发任务时都会重新读取这个文件，修改后在下一次请求立即生效。
 
@@ -242,10 +273,12 @@ Windows：
 | 返回内容中的标识 | 含义 | 处理方式 |
 | --- | --- | --- |
 | `EXTENSION_OFFLINE` | 扩展没有连接到 Hub | 确认 Chrome 正在运行、已粘贴 Token，并且扩展弹窗显示 `connected` |
+| `PAGE_BUSY` | Gemini 标签页上的上一个任务还没有释放 | 稍后重试。如果持续出现，刷新 Gemini 标签页 |
 | `LOGIN_REQUIRED` | 专用标签页跳转到了 Google 登录页 | 在 Chrome 中登录 Google 账号后重试 |
 | `CONTENT_SCRIPT_UNREACHABLE` | 无法与 Gemini 页面通信 | 确认专用标签页停留在 `https://gemini.google.com` |
 | `SELECTOR_MISS_TEXTBOX` | 找不到输入框 | 可能是未登录或网页改版，检查 `selectors.json` |
-| `WEB_TIMEOUT`、`GENERATION_TIMEOUT` | 网页端在约 5 分钟内没有返回结果 | 稍后重试 |
+| `UNKNOWN_MODE_KEYWORDS`、`SELECTOR_MISS_MODEL_PICKER` | 没有配置模型切换相关的选择器或关键词 | 在 `selectors.json` 中补齐 `modelPickerButton`、`modelKeywords` 和 `modelOption` |
+| `WEB_TIMEOUT`、`GENERATION_TIMEOUT` | 网页端在超时上限内没有返回结果 | 调大 `timeout_seconds` 后重试 |
 
 ## 使用注意
 
@@ -253,7 +286,7 @@ Windows：
 - **DOM 改版后的热修**：如果 Gemini 网页改版导致找不到输入框或按钮，在 Gemini 页面打开 DevTools 查看对应控件的新属性，修改 `~/.gemini-bridge/selectors.json` 即可，不需要改代码或重新编译。
 - **后台标签页节流**：Chrome 会把非激活标签页的定时器降频到约 1 秒一次，回复收尾可能多等 1–2 秒。如果开启了“内存节省程序”，建议把 `gemini.google.com` 加入白名单，避免专用标签页被休眠丢弃。
 - **文件上传兼容性**：不同版本的 Gemini 网页前端对粘贴上传文件的支持可能存在差异。如果附件没有挂上，把页面上传按钮或隐藏的 `input[type="file"]` 的选择器补进 `selectors.json` 的 `fileInput`。
-- **超时设置**：单个网页任务最长等待约 5 分钟，超时后按失败处理。
+- **超时设置**：任务的默认超时上限是 15 分钟，可以通过 `timeout_seconds` 调整，最长 30 分钟。
 
 ## 安全说明
 

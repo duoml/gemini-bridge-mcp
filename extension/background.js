@@ -6,12 +6,20 @@ let pingTimer = null;
 let reconnectTimer = null;
 let connectionState = "disconnected";
 
+const activeJobs = new Map();
+
 async function getSettings() {
   const res = await chrome.storage.local.get(["hubWsUrl", "token"]);
   return {
     hubWsUrl: res.hubWsUrl || DEFAULT_HUB_WS,
     token: (res.token || "").trim(),
   };
+}
+
+function sendWs(payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
 }
 
 function stopTimers() {
@@ -52,9 +60,7 @@ async function connectHub() {
     connectionState = "connected";
     stopTimers();
     pingTimer = setInterval(() => {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "ping" }));
-      }
+      sendWs({ type: "ping" });
     }, 20000);
   };
 
@@ -64,15 +70,18 @@ async function connectHub() {
       if (msg.type === "pong") return;
       if (msg.type === "RUN_TASK") {
         void handleRunTask(msg);
+      } else if (msg.type === "CANCEL_TASK") {
+        void handleCancelTask(msg);
       }
     } catch {
-      // 忽略无法解析的消息
+      // 忽略异常消息
     }
   };
 
   socket.onclose = () => {
     if (ws === socket) ws = null;
     connectionState = "disconnected";
+    activeJobs.clear();
     stopTimers();
     scheduleReconnect(5000);
   };
@@ -136,7 +145,6 @@ async function getOrPrepareDedicatedTab(conversationUrl) {
   }
 
   if (!tab) {
-    // 优先复用已打开的 Gemini 标签页，避免反复多开；否则在后台静默新建
     const existing = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
     if (existing.length > 0 && existing[0].id) {
       tab = existing[0];
@@ -149,7 +157,7 @@ async function getOrPrepareDedicatedTab(conversationUrl) {
   const currentUrl = tab.url || "";
   const needNavigate = conversationUrl
     ? currentUrl !== conversationUrl
-    : !currentUrl.startsWith(GEMINI_HOME) || currentUrl !== GEMINI_HOME;
+    : currentUrl !== GEMINI_HOME;
 
   if (needNavigate) {
     await chrome.tabs.update(tab.id, { url: targetUrl });
@@ -168,33 +176,79 @@ async function getOrPrepareDedicatedTab(conversationUrl) {
 }
 
 async function handleRunTask(msg) {
-  const sendBack = (payload) => {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: "TASK_RESULT", jobId: msg.jobId, ...payload }));
-    }
-  };
-
   try {
+    sendWs({ type: "TASK_PROGRESS", jobId: msg.jobId, phase: "preparing_tab" });
     const tabId = await getOrPrepareDedicatedTab(msg.conversationUrl);
-    const result = await chrome.tabs.sendMessage(tabId, {
-      type: "RUN_TASK",
+    activeJobs.set(msg.jobId, tabId);
+
+    const ack = await chrome.tabs.sendMessage(tabId, {
+      type: "START_TASK",
+      jobId: msg.jobId,
       prompt: msg.prompt,
       bundleName: msg.bundleName,
       bundleText: msg.bundleText,
+      mode: msg.mode || "current",
       selectors: msg.selectors,
-      timeoutMs: msg.timeoutMs || 280000,
+      timeoutMs: msg.timeoutMs || 900000,
     });
 
-    if (!result || result.error) {
-      sendBack({ error: result?.error || "UNKNOWN_CONTENT_ERROR" });
-    } else {
-      sendBack({
-        markdown: result.markdown,
-        conversationUrl: result.conversationUrl,
+    if (!ack || !ack.accepted) {
+      activeJobs.delete(msg.jobId);
+      sendWs({
+        type: "TASK_RESULT",
+        jobId: msg.jobId,
+        error: ack?.error || "TASK_REJECTED: 内容脚本未接受任务",
       });
     }
   } catch (err) {
-    sendBack({ error: err instanceof Error ? err.message : String(err) });
+    activeJobs.delete(msg.jobId);
+    sendWs({
+      type: "TASK_RESULT",
+      jobId: msg.jobId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+async function handleCancelTask(msg) {
+  const jobId = msg.jobId;
+  let tabId = activeJobs.get(jobId);
+  activeJobs.delete(jobId);
+
+  if (!tabId) {
+    const { dedicatedTabId } = await chrome.storage.session.get("dedicatedTabId");
+    tabId = dedicatedTabId;
+  }
+
+  if (!tabId) {
+    sendWs({
+      type: "CANCEL_ACK",
+      jobId,
+      stopClicked: false,
+      note: "NO_ACTIVE_TAB",
+    });
+    return;
+  }
+
+  try {
+    const res = await chrome.tabs.sendMessage(tabId, {
+      type: "CANCEL_TASK",
+      jobId,
+      selectors: msg.selectors,
+    });
+    sendWs({
+      type: "CANCEL_ACK",
+      jobId,
+      stopClicked: Boolean(res?.stopClicked),
+      note: res?.note,
+    });
+  } catch (err) {
+    sendWs({
+      type: "CANCEL_ACK",
+      jobId,
+      stopClicked: false,
+      note: err instanceof Error ? err.message : String(err),
+    });
   }
 }
 
@@ -240,7 +294,45 @@ async function extractMarkdownFromMainWorld(tabId) {
   return results?.[0]?.result ?? null;
 }
 
+chrome.tabs.onRemoved.addListener((removedTabId) => {
+  for (const [jobId, tabId] of activeJobs.entries()) {
+    if (tabId === removedTabId) {
+      activeJobs.delete(jobId);
+      sendWs({
+        type: "TASK_RESULT",
+        jobId,
+        error: "TAB_CLOSED: 任务执行期间 Gemini 专用标签页被关闭",
+      });
+    }
+  }
+});
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg.type === "TASK_PROGRESS" && msg.jobId) {
+    sendWs({
+      type: "TASK_PROGRESS",
+      jobId: msg.jobId,
+      phase: msg.phase,
+      activeMode: msg.activeMode,
+    });
+    sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.type === "TASK_RESULT" && msg.jobId) {
+    activeJobs.delete(msg.jobId);
+    sendWs({
+      type: "TASK_RESULT",
+      jobId: msg.jobId,
+      markdown: msg.markdown,
+      conversationUrl: msg.conversationUrl,
+      activeMode: msg.activeMode,
+      error: msg.error,
+    });
+    sendResponse({ ok: true });
+    return false;
+  }
+
   if (msg.type === "EXTRACT_COPY" && sender.tab?.id) {
     extractMarkdownFromMainWorld(sender.tab.id)
       .then((markdown) => sendResponse({ markdown }))

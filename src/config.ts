@@ -8,10 +8,13 @@ export const CONFIG_PATH = path.join(BRIDGE_DIR, "config.json");
 export const AUTH_PATH = path.join(BRIDGE_DIR, "auth.json");
 export const SELECTORS_PATH = path.join(BRIDGE_DIR, "selectors.json");
 
+export type ModelMode = "current" | "thinking" | "pro" | "fast";
+
 export interface BridgeConfig {
   port: number;
   allowedExtensionIds: string[];
   minIntervalMs: number;
+  taskTimeoutMs: number;
 }
 
 export interface SelectorsConfig {
@@ -21,12 +24,17 @@ export interface SelectorsConfig {
   responseContainer: string[];
   copyButton: string[];
   fileInput: string[];
+  modelPickerButton: string[];
+  modelKeywords: Record<Exclude<ModelMode, "current">, string[]>;
+  modelOption: string[];
+  thinkingIndicator: string[];
 }
 
 const DEFAULT_CONFIG: BridgeConfig = {
   port: 19222,
   allowedExtensionIds: [],
   minIntervalMs: 3000,
+  taskTimeoutMs: 900_000,
 };
 
 export const DEFAULT_SELECTORS: SelectorsConfig = {
@@ -56,6 +64,11 @@ export const DEFAULT_SELECTORS: SelectorsConfig = {
     "copy-button button",
   ],
   fileInput: ["input[type='file']"],
+  // 模型切换与思考指示器依赖 Gemini 页面的具体结构，默认留空；使用 thinking / pro / fast 模式前需在 selectors.json 中补齐
+  modelPickerButton: [],
+  modelKeywords: { thinking: [], pro: [], fast: [] },
+  modelOption: [],
+  thinkingIndicator: [],
 };
 
 export function ensureBridgeDir(): void {

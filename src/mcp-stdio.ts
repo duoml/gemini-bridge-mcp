@@ -12,6 +12,11 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const config = loadConfig();
 const token = getOrCreateToken();
 
+const ModeSchema = z
+  .enum(["current", "thinking", "pro", "fast"])
+  .default("current")
+  .describe("网页端模型/模式：current（保持当前）、thinking（深度思考）、pro（Pro 模式）、fast（快速模式）");
+
 interface HubResponse {
   status: number;
   data: Record<string, unknown>;
@@ -21,7 +26,7 @@ function hubRequest(
   method: "GET" | "POST",
   reqPath: string,
   body?: unknown,
-  timeoutMs = 70_000
+  timeoutMs = 75_000
 ): Promise<HubResponse> {
   return new Promise((resolve, reject) => {
     const payload = body !== undefined ? JSON.stringify(body) : undefined;
@@ -97,6 +102,8 @@ function formatJobOutput(data: Record<string, unknown>, extraNote?: string): str
   const status = String(data.status || "unknown");
   if (status === "completed") {
     const header = [
+      data.activeMode ? `[mode: ${data.activeMode}]` : "",
+      data.elapsedSeconds ? `[elapsed: ${data.elapsedSeconds}s]` : "",
       data.conversationUrl ? `[conversation_url: ${data.conversationUrl}]` : "",
       extraNote || "",
     ]
@@ -106,28 +113,39 @@ function formatJobOutput(data: Record<string, unknown>, extraNote?: string): str
   }
   if (status === "queued" || status === "running") {
     return [
-      `任务仍在 Gemini 网页端执行（status: ${status}）。`,
-      `请调用 gemini_poll(job_id="${data.jobId}") 继续获取结果。`,
+      `任务仍在 Gemini 网页端执行（status: ${status}, phase: ${data.phase || "unknown"}, elapsed: ${data.elapsedSeconds ?? 0}s${data.activeMode ? `, mode: ${data.activeMode}` : ""}）。`,
+      `请继续调用 gemini_poll(job_id="${data.jobId}", wait_seconds=45) 获取结果，或调用 gemini_cancel(job_id="${data.jobId}") 中止任务。`,
     ].join("\n");
+  }
+  if (status === "cancelled") {
+    return `任务已取消（job_id: ${data.jobId || "n/a"}）。`;
   }
   return `任务失败（job_id: ${data.jobId || "n/a"}）：${String(data.error || "未知错误")}`;
 }
 
 const server = new McpServer({
   name: "gemini-bridge",
-  version: "0.2.0",
+  version: "0.4.0",
 });
 
 server.tool(
   "gemini_ask",
-  "调用 Gemini 网页端进行深度思考、架构设计、多文件代码分析或长文档推理。",
+  "调用 Gemini 网页端进行深度思考、架构设计、多文件代码分析或长文档推理，支持自动切换 Thinking / Pro 模式与 5 分钟以上长思考等待。",
   {
     prompt: z.string().min(1).describe("发给 Gemini 网页端的完整任务指令"),
-    files: z.array(z.string()).optional().describe("可选：需要由本地 MCP 自动打包上传的文件或目录绝对路径列表"),
+    files: z.array(z.string()).optional().describe("可选：由本地 MCP 自动打包上传的文件或目录绝对路径列表"),
+    mode: ModeSchema,
     conversation_url: z.string().url().optional().describe("可选：续接上一次 Gemini 网页端对话线程的 URL"),
-    wait_seconds: z.number().int().min(5).max(60).default(45).describe("同步等待秒数，超时返回 job_id 供轮询"),
+    wait_seconds: z.number().int().min(5).max(60).default(45).describe("本次同步等待秒数，超时返回 job_id 供分段轮询"),
+    timeout_seconds: z
+      .number()
+      .int()
+      .min(60)
+      .max(1800)
+      .default(900)
+      .describe("网页端任务总超时上限（秒），默认 900 秒（15 分钟），最长 1800 秒"),
   },
-  async ({ prompt, files, conversation_url, wait_seconds }) => {
+  async ({ prompt, files, mode, conversation_url, wait_seconds, timeout_seconds }) => {
     await ensureHubRunning();
 
     let bundleText: string | undefined;
@@ -142,8 +160,10 @@ server.tool(
       prompt,
       bundleName: "context-bundle.md",
       bundleText,
+      mode,
       conversationUrl: conversation_url,
       waitSeconds: wait_seconds,
+      timeoutSeconds: timeout_seconds,
     });
 
     return {
@@ -160,9 +180,11 @@ server.tool(
     diff_range: z.string().optional().describe("可选 git diff 范围（例如 main...HEAD），默认对比 HEAD"),
     focus: z.string().default("请重点检查逻辑缺陷、边界条件、性能风险与并发安全问题。").describe("审查侧重点"),
     extra_files: z.array(z.string()).optional().describe("可选：补充上下文文件或目录路径"),
+    mode: ModeSchema,
     conversation_url: z.string().url().optional().describe("可选：复用已有方案讨论线程的 URL"),
+    timeout_seconds: z.number().int().min(60).max(1800).default(900).describe("网页端总超时上限（秒），默认 900 秒"),
   },
-  async ({ repo_path, diff_range, focus, extra_files, conversation_url }) => {
+  async ({ repo_path, diff_range, focus, extra_files, mode, conversation_url, timeout_seconds }) => {
     await ensureHubRunning();
 
     const diff = collectGitDiff(repo_path, diff_range);
@@ -179,8 +201,10 @@ server.tool(
       prompt: `请对附件中的 Git Diff 进行代码审查。\n审查要求：${focus}\n请按严重程度（高/中/低）给出具体文件位置、问题原因与修改建议。`,
       bundleName: "git-diff-review.md",
       bundleText,
+      mode,
       conversationUrl: conversation_url,
       waitSeconds: 45,
+      timeoutSeconds: timeout_seconds,
     });
 
     return {
@@ -191,10 +215,10 @@ server.tool(
 
 server.tool(
   "gemini_poll",
-  "轮询获取 Gemini 网页端长耗时深度思考任务的最终结果。",
+  "轮询获取 Gemini 网页端长耗时深度思考任务的最新进度或最终结果。",
   {
     job_id: z.string().min(1).describe("gemini_ask 或 gemini_review 返回的 job_id"),
-    wait_seconds: z.number().int().min(1).max(60).default(30),
+    wait_seconds: z.number().int().min(1).max(60).default(45),
   },
   async ({ job_id, wait_seconds }) => {
     await ensureHubRunning();
@@ -206,8 +230,43 @@ server.tool(
 );
 
 server.tool(
+  "gemini_cancel",
+  "主动停止 Gemini 网页端正在生成的任务（点击网页停止按钮）并/或取消队列中排队的任务。",
+  {
+    job_id: z.string().optional().describe("可选：指定要取消的 job_id；不传则默认取消当前正在网页端运行的任务"),
+    clear_queue: z.boolean().default(false).describe("设为 true 时同时取消队列中所有等待执行的任务"),
+  },
+  async ({ job_id, clear_queue }) => {
+    await ensureHubRunning();
+    const res = await hubRequest(
+      "POST",
+      "/jobs/cancel",
+      {
+        jobId: job_id,
+        clearQueue: clear_queue,
+      },
+      15_000
+    );
+
+    const data = res.data;
+    const cancelled = Array.isArray(data.cancelledJobIds) ? (data.cancelledJobIds as string[]) : [];
+    const notes = Array.isArray(data.notes) ? (data.notes as string[]) : [];
+    const lines = [
+      cancelled.length > 0 ? `已取消任务（${cancelled.length} 个）：${cancelled.join(", ")}` : "未取消任何活跃任务。",
+      `网页停止按钮触发：${data.stopClicked ? "是" : "否"}${data.extensionNote ? `（${data.extensionNote}）` : ""}`,
+      `剩余排队任务数：${data.remainingQueueLength ?? 0}`,
+      ...notes.map((n) => `说明：${n}`),
+    ];
+
+    return {
+      content: [{ type: "text", text: lines.join("\n") }],
+    };
+  }
+);
+
+server.tool(
   "gemini_health",
-  "检查本地 Hub 与 Chrome 扩展 WebSocket 连接状态。",
+  "检查本地 Hub、当前运行任务、队列长度与 Chrome 扩展连接状态。",
   {},
   async () => {
     await ensureHubRunning();
