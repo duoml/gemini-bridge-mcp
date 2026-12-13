@@ -1,12 +1,20 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import { WebSocketServer, WebSocket, RawData } from "ws";
-import { getOrCreateToken, loadConfig, loadSelectors, ModelMode } from "./config.js";
+import {
+  BRIDGE_VERSION,
+  getOrCreateToken,
+  loadConfig,
+  loadSelectors,
+  ModelMode,
+  saveConfig,
+} from "./config.js";
 
 interface JobRequest {
   prompt: string;
   bundleName?: string;
   bundleText?: string;
+  bundleSummary?: string;
   conversationUrl?: string;
   mode?: ModelMode;
   waitSeconds?: number;
@@ -32,12 +40,14 @@ interface JobRecord {
   prompt: string;
   bundleName?: string;
   bundleText?: string;
+  bundleSummary?: string;
   conversationUrl?: string;
   timeoutMs: number;
   markdown?: string;
   error?: string;
   createdAt: number;
   startedAt?: number;
+  finishedAt?: number;
   updatedAt: number;
   waiters: Array<() => void>;
 }
@@ -46,11 +56,14 @@ const config = loadConfig();
 const authToken = getOrCreateToken();
 const jobs = new Map<string, JobRecord>();
 const queue: string[] = [];
+const hubStartedAt = Date.now();
 
 let extSocket: WebSocket | null = null;
+let connectedExtensionId: string | null = null;
 let processingQueue = false;
 let currentRunningJobId: string | null = null;
 let lastWebFinishAt = 0;
+let lastHttpActivityAt = Date.now();
 
 interface PendingWsTask {
   resolve: (data: { markdown: string; conversationUrl?: string; activeMode?: string }) => void;
@@ -78,11 +91,17 @@ function isValidBearer(req: http.IncomingMessage): boolean {
   return safeEqual(header.slice(7).trim(), authToken);
 }
 
+function extractExtensionId(origin: string | undefined): string | null {
+  if (!origin || !origin.startsWith("chrome-extension://")) return null;
+  const extId = origin.replace("chrome-extension://", "").split("/")[0].trim();
+  return extId || null;
+}
+
 function isValidExtensionOrigin(origin: string | undefined): boolean {
-  if (!origin || !origin.startsWith("chrome-extension://")) return false;
+  const extId = extractExtensionId(origin);
+  if (!extId) return false;
   const freshCfg = loadConfig();
   if (freshCfg.allowedExtensionIds.length === 0) return true;
-  const extId = origin.replace("chrome-extension://", "").split("/")[0];
   return freshCfg.allowedExtensionIds.includes(extId);
 }
 
@@ -92,6 +111,11 @@ function notifyWaiters(job: JobRecord): void {
     const fn = job.waiters.shift();
     fn?.();
   }
+}
+
+function releaseJobPayloadMemory(job: JobRecord): void {
+  job.bundleText = undefined;
+  job.prompt = "";
 }
 
 function waitForJob(job: JobRecord, waitSeconds: number): Promise<void> {
@@ -113,22 +137,42 @@ function waitForJob(job: JobRecord, waitSeconds: number): Promise<void> {
 }
 
 function serializeJob(job: JobRecord) {
+  const endTs = job.finishedAt || Date.now();
   return {
     jobId: job.id,
     status: job.status,
     requestedMode: job.requestedMode,
     activeMode: job.activeMode,
     phase: job.phase,
-    elapsedSeconds: job.startedAt ? Math.floor((Date.now() - job.startedAt) / 1000) : 0,
+    elapsedSeconds: job.startedAt ? Math.floor((endTs - job.startedAt) / 1000) : 0,
+    bundleSummary: job.bundleSummary,
     markdown: job.markdown,
     conversationUrl: job.conversationUrl,
     error: job.error,
   };
 }
 
-function dispatchToExtension(
+async function waitForExtensionReady(maxWaitMs = 5000): Promise<boolean> {
+  if (extSocket && extSocket.readyState === WebSocket.OPEN) return true;
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 250));
+    if (extSocket && extSocket.readyState === WebSocket.OPEN) return true;
+  }
+  return false;
+}
+
+async function dispatchToExtension(
   job: JobRecord
 ): Promise<{ markdown: string; conversationUrl?: string; activeMode?: string }> {
+  const ready = await waitForExtensionReady(5000);
+  if (!ready || !extSocket || extSocket.readyState !== WebSocket.OPEN) {
+    throw new Error("EXTENSION_OFFLINE: Chrome 扩展未连接到本地 Hub");
+  }
+  if (job.status !== "running") {
+    throw new Error("CANCELLED_BY_USER");
+  }
+
   return new Promise((resolve, reject) => {
     if (!extSocket || extSocket.readyState !== WebSocket.OPEN) {
       reject(new Error("EXTENSION_OFFLINE: Chrome 扩展未连接到本地 Hub"));
@@ -171,7 +215,7 @@ function requestExtensionCancel(jobId: string): Promise<CancelAck> {
     const timer = setTimeout(() => {
       pendingCancelAcks.delete(jobId);
       resolve({ stopClicked: false, note: "CANCEL_ACK_TIMEOUT" });
-    }, 4000);
+    }, 8000);
 
     pendingCancelAcks.set(jobId, { resolve, timer });
 
@@ -189,6 +233,8 @@ async function cancelRunningJob(job: JobRecord): Promise<CancelAck> {
   job.status = "cancelled";
   job.phase = "cancelled";
   job.error = "CANCELLED_BY_USER";
+  job.finishedAt = Date.now();
+  releaseJobPayloadMemory(job);
   notifyWaiters(job);
 
   // 先等扩展点击网页停止按钮并清理页面状态，再释放队列锁
@@ -218,6 +264,8 @@ async function handleCancelRequest(body: CancelRequest) {
         qJob.status = "cancelled";
         qJob.phase = "cancelled";
         qJob.error = "CANCELLED_BY_USER";
+        qJob.finishedAt = Date.now();
+        releaseJobPayloadMemory(qJob);
         notifyWaiters(qJob);
         cancelledJobIds.push(queuedId);
       }
@@ -236,6 +284,8 @@ async function handleCancelRequest(body: CancelRequest) {
       job.status = "cancelled";
       job.phase = "cancelled";
       job.error = "CANCELLED_BY_USER";
+      job.finishedAt = Date.now();
+      releaseJobPayloadMemory(job);
       notifyWaiters(job);
       cancelledJobIds.push(targetId);
     } else if (job.status === "running") {
@@ -297,6 +347,7 @@ async function processQueue(): Promise<void> {
           job.activeMode = res.activeMode || job.activeMode;
           job.phase = "completed";
           job.status = "completed";
+          job.finishedAt = Date.now();
         }
       } catch (err) {
         lastWebFinishAt = Date.now();
@@ -304,8 +355,10 @@ async function processQueue(): Promise<void> {
           job.phase = "failed";
           job.status = "failed";
           job.error = err instanceof Error ? err.message : String(err);
+          job.finishedAt = Date.now();
         }
       } finally {
+        releaseJobPayloadMemory(job);
         if (currentRunningJobId === job.id) {
           currentRunningJobId = null;
         }
@@ -343,25 +396,67 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
   res.end(body);
 }
 
+function bindExtensionIdToWhitelist(extId: string): string[] {
+  const freshCfg = loadConfig();
+  if (!freshCfg.allowedExtensionIds.includes(extId)) {
+    freshCfg.allowedExtensionIds = [...freshCfg.allowedExtensionIds, extId];
+    saveConfig(freshCfg);
+  }
+  return freshCfg.allowedExtensionIds;
+}
+
 const server = http.createServer(async (req, res) => {
+  lastHttpActivityAt = Date.now();
   const url = new URL(req.url || "/", `http://127.0.0.1:${config.port}`);
 
   if (req.method === "GET" && url.pathname === "/health") {
     const freshCfg = loadConfig();
     sendJson(res, 200, {
       ok: true,
+      version: BRIDGE_VERSION,
       pid: process.pid,
       port: config.port,
+      startedAt: new Date(hubStartedAt).toISOString(),
       extensionConnected: Boolean(extSocket && extSocket.readyState === WebSocket.OPEN),
+      connectedExtensionId,
+      allowedExtensionIdsCount: freshCfg.allowedExtensionIds.length,
       currentRunningJobId,
       queueLength: queue.length,
       defaultTaskTimeoutSeconds: Math.round(freshCfg.taskTimeoutMs / 1000),
+      idleShutdownSeconds: Math.round((freshCfg.idleShutdownMs || 0) / 1000),
     });
     return;
   }
 
   if (!isValidBearer(req)) {
     sendJson(res, 401, { error: "Unauthorized" });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/shutdown") {
+    try {
+      const body = await readJsonBody<{ force?: boolean }>(req);
+      if (!body.force && (currentRunningJobId || queue.length > 0)) {
+        sendJson(res, 409, {
+          ok: false,
+          error: "HUB_BUSY",
+          currentRunningJobId,
+          queueLength: queue.length,
+        });
+        return;
+      }
+      sendJson(res, 200, { ok: true, shuttingDown: true, version: BRIDGE_VERSION });
+      setTimeout(() => {
+        try {
+          extSocket?.close(1001, "Hub shutting down");
+          server.close(() => process.exit(0));
+        } finally {
+          setTimeout(() => process.exit(0), 500).unref();
+        }
+      }, 50);
+    } catch (err) {
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
     return;
   }
 
@@ -397,6 +492,7 @@ const server = http.createServer(async (req, res) => {
         prompt: body.prompt,
         bundleName: body.bundleName,
         bundleText: body.bundleText,
+        bundleSummary: body.bundleSummary,
         conversationUrl: body.conversationUrl,
         timeoutMs: timeoutSec * 1000,
         createdAt: Date.now(),
@@ -463,11 +559,13 @@ server.on("upgrade", (req, socket, head) => {
   });
 });
 
-wss.on("connection", (ws) => {
+wss.on("connection", (ws, req) => {
   if (extSocket && extSocket.readyState === WebSocket.OPEN) {
     extSocket.close(1000, "Replaced by new extension connection");
   }
   extSocket = ws;
+  const currentExtId = extractExtensionId(req.headers.origin);
+  connectedExtensionId = currentExtId;
 
   ws.on("message", (raw: RawData) => {
     try {
@@ -485,6 +583,16 @@ wss.on("connection", (ws) => {
 
       if (msg.type === "ping") {
         ws.send(JSON.stringify({ type: "pong" }));
+        return;
+      }
+
+      if (msg.type === "BIND_EXTENSION_ID") {
+        if (!currentExtId) {
+          ws.send(JSON.stringify({ type: "BIND_EXTENSION_ACK", ok: false, error: "UNKNOWN_EXTENSION_ID" }));
+          return;
+        }
+        const allowedExtensionIds = bindExtensionIdToWhitelist(currentExtId);
+        ws.send(JSON.stringify({ type: "BIND_EXTENSION_ACK", ok: true, extensionId: currentExtId, allowedExtensionIds }));
         return;
       }
 
@@ -532,7 +640,10 @@ wss.on("connection", (ws) => {
   });
 
   ws.on("close", () => {
-    if (extSocket === ws) extSocket = null;
+    if (extSocket === ws) {
+      extSocket = null;
+      connectedExtensionId = null;
+    }
     for (const [jobId, pending] of pendingWsTasks) {
       clearTimeout(pending.timer);
       pending.reject(new Error("EXTENSION_DISCONNECTED: 任务执行期间扩展连接中断"));
@@ -546,6 +657,19 @@ wss.on("connection", (ws) => {
   });
 });
 
+// 可选空闲自动退出守护（idleShutdownMs > 0 时生效）
+setInterval(() => {
+  const freshCfg = loadConfig();
+  if (!freshCfg.idleShutdownMs || freshCfg.idleShutdownMs <= 0) return;
+  if (currentRunningJobId || queue.length > 0) return;
+  if (Date.now() - lastHttpActivityAt >= freshCfg.idleShutdownMs) {
+    console.error("[gemini-bridge-hub] idle timeout reached, shutting down");
+    extSocket?.close(1001, "Idle shutdown");
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 500).unref();
+  }
+}, 60_000).unref();
+
 server.on("error", (err: NodeJS.ErrnoException) => {
   if (err.code === "EADDRINUSE") {
     process.exit(0);
@@ -555,5 +679,5 @@ server.on("error", (err: NodeJS.ErrnoException) => {
 });
 
 server.listen(config.port, "127.0.0.1", () => {
-  console.error(`[gemini-bridge-hub] listening on http://127.0.0.1:${config.port}`);
+  console.error(`[gemini-bridge-hub] v${BRIDGE_VERSION} listening on http://127.0.0.1:${config.port}`);
 });

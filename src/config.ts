@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+export const BRIDGE_VERSION = "0.5.0";
 export const BRIDGE_DIR = path.join(os.homedir(), ".gemini-bridge");
 export const CONFIG_PATH = path.join(BRIDGE_DIR, "config.json");
 export const AUTH_PATH = path.join(BRIDGE_DIR, "auth.json");
@@ -15,26 +16,31 @@ export interface BridgeConfig {
   allowedExtensionIds: string[];
   minIntervalMs: number;
   taskTimeoutMs: number;
+  idleShutdownMs: number;
 }
 
 export interface SelectorsConfig {
   textbox: string[];
   sendButton: string[];
   stopButton: string[];
+  userQuery: string[];
   responseContainer: string[];
   copyButton: string[];
   fileInput: string[];
+  attachmentChip: string[];
   modelPickerButton: string[];
-  modelKeywords: Record<Exclude<ModelMode, "current">, string[]>;
   modelOption: string[];
   thinkingIndicator: string[];
+  modelKeywords: Record<Exclude<ModelMode, "current">, string[]>;
+  modelSubmenuKeywords: Record<Exclude<ModelMode, "current">, string[]>;
 }
 
 const DEFAULT_CONFIG: BridgeConfig = {
   port: 19222,
   allowedExtensionIds: [],
   minIntervalMs: 3000,
-  taskTimeoutMs: 900_000,
+  taskTimeoutMs: 900_000, // 默认允许单次深度思考最长等待 15 分钟
+  idleShutdownMs: 0, // 0 表示不自动空闲退出；可设为正毫秒数（如 1800000）启用空闲自退
 };
 
 export const DEFAULT_SELECTORS: SelectorsConfig = {
@@ -46,29 +52,75 @@ export const DEFAULT_SELECTORS: SelectorsConfig = {
   sendButton: [
     "button[aria-label*='Send']",
     "button[aria-label*='发送']",
-    "button.send-button",
+    "button.send-button:not(.stop)",
   ],
   stopButton: [
     "button[aria-label*='Stop']",
     "button[aria-label*='停止']",
+    "button[aria-label*='中断']",
     "button.stop-button",
+    "button.send-button.stop",
+    "button.submit.stop",
+  ],
+  userQuery: [
+    "user-query",
+    ".user-query-container",
+    "[data-test-id='user-query']",
   ],
   responseContainer: [
-    "model-response message-content",
-    "message-content.model-response-text",
     "model-response",
+    "message-content.model-response-text",
   ],
   copyButton: [
+    "message-actions copy-button button",
+    "model-response-actions copy-button button",
+    "copy-button[data-test-id='copy-button'] button",
+    "button[data-test-id='copy-button']",
+    "copy-button button",
+    "button[aria-label*='Copy response']",
+    "button[aria-label*='复制回答']",
+    "button[aria-label*='复制内容']",
     "button[aria-label*='Copy']",
     "button[aria-label*='复制']",
-    "copy-button button",
   ],
   fileInput: ["input[type='file']"],
-  // 模型切换与思考指示器依赖 Gemini 页面的具体结构，默认留空；使用 thinking / pro / fast 模式前需在 selectors.json 中补齐
-  modelPickerButton: [],
-  modelKeywords: { thinking: [], pro: [], fast: [] },
-  modelOption: [],
+  attachmentChip: [
+    "uploader-file-preview",
+    "file-preview",
+    "[data-test-id='file-preview']",
+    ".file-preview-chip",
+    "button[aria-label*='Remove file']",
+    "button[aria-label*='移除文件']",
+  ],
+  modelPickerButton: [
+    "button[data-test-id='bard-mode-menu-button']",
+    "bard-mode-switcher button",
+    "button.input-area-switch",
+    "button[aria-haspopup='menu'][aria-label*='mode']",
+    "button[aria-haspopup='menu'][aria-label*='模型']",
+    "button[aria-haspopup='menu'][aria-label*='模式']",
+  ],
+  modelOption: [
+    "button[data-test-id^='bard-mode-option']",
+    "button.bard-mode-list-button",
+    "[role='menuitemradio']",
+    "[role='menuitem']",
+    ".mat-mdc-menu-item",
+    ".mat-mdc-menu-content button",
+    "[role='option']",
+    "[role='radio']",
+  ],
   thinkingIndicator: [],
+  modelKeywords: {
+    thinking: ["Thinking", "深度思考", "推理", "Neon 高", "高思考"],
+    pro: ["Pro", "专业"],
+    fast: ["Fast", "Flash", "快速", "极速"],
+  },
+  modelSubmenuKeywords: {
+    thinking: ["高", "High", "深度", "Deep", "Max", "最大"],
+    pro: ["中", "Medium", "Balanced", "均衡", "标准", "Pro"],
+    fast: ["低", "Low", "快速", "极速", "Fast", "最小", "Minimal", "关闭", "Off"],
+  },
 };
 
 export function ensureBridgeDir(): void {
@@ -93,6 +145,11 @@ export function loadConfig(): BridgeConfig {
   }
 }
 
+export function saveConfig(nextConfig: BridgeConfig): void {
+  ensureBridgeDir();
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify(nextConfig, null, 2), "utf8");
+}
+
 export function getOrCreateToken(): string {
   ensureBridgeDir();
   if (fs.existsSync(AUTH_PATH)) {
@@ -115,12 +172,31 @@ export function loadSelectors(): SelectorsConfig {
   ensureBridgeDir();
   if (!fs.existsSync(SELECTORS_PATH)) {
     fs.writeFileSync(SELECTORS_PATH, JSON.stringify(DEFAULT_SELECTORS, null, 2), "utf8");
-    return { ...DEFAULT_SELECTORS };
+    return {
+      ...DEFAULT_SELECTORS,
+      modelKeywords: { ...DEFAULT_SELECTORS.modelKeywords },
+      modelSubmenuKeywords: { ...DEFAULT_SELECTORS.modelSubmenuKeywords },
+    };
   }
   try {
     const raw = JSON.parse(fs.readFileSync(SELECTORS_PATH, "utf8")) as Partial<SelectorsConfig>;
-    return { ...DEFAULT_SELECTORS, ...raw };
+    return {
+      ...DEFAULT_SELECTORS,
+      ...raw,
+      modelKeywords: {
+        ...DEFAULT_SELECTORS.modelKeywords,
+        ...(raw.modelKeywords || {}),
+      },
+      modelSubmenuKeywords: {
+        ...DEFAULT_SELECTORS.modelSubmenuKeywords,
+        ...(raw.modelSubmenuKeywords || {}),
+      },
+    };
   } catch {
-    return { ...DEFAULT_SELECTORS };
+    return {
+      ...DEFAULT_SELECTORS,
+      modelKeywords: { ...DEFAULT_SELECTORS.modelKeywords },
+      modelSubmenuKeywords: { ...DEFAULT_SELECTORS.modelSubmenuKeywords },
+    };
   }
 }

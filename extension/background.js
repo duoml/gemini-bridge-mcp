@@ -7,6 +7,7 @@ let reconnectTimer = null;
 let connectionState = "disconnected";
 
 const activeJobs = new Map();
+let pendingBindResolver = null;
 
 async function getSettings() {
   const res = await chrome.storage.local.get(["hubWsUrl", "token"]);
@@ -19,7 +20,9 @@ async function getSettings() {
 function sendWs(payload) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload));
+    return true;
   }
+  return false;
 }
 
 function stopTimers() {
@@ -68,6 +71,14 @@ async function connectHub() {
     try {
       const msg = JSON.parse(event.data);
       if (msg.type === "pong") return;
+      if (msg.type === "BIND_EXTENSION_ACK") {
+        if (pendingBindResolver) {
+          const resolve = pendingBindResolver;
+          pendingBindResolver = null;
+          resolve(msg);
+        }
+        return;
+      }
       if (msg.type === "RUN_TASK") {
         void handleRunTask(msg);
       } else if (msg.type === "CANCEL_TASK") {
@@ -82,8 +93,13 @@ async function connectHub() {
     if (ws === socket) ws = null;
     connectionState = "disconnected";
     activeJobs.clear();
+    if (pendingBindResolver) {
+      const resolve = pendingBindResolver;
+      pendingBindResolver = null;
+      resolve({ ok: false, error: "EXTENSION_DISCONNECTED" });
+    }
     stopTimers();
-    scheduleReconnect(5000);
+    scheduleReconnect(3000);
   };
 
   socket.onerror = () => {
@@ -91,34 +107,83 @@ async function connectHub() {
   };
 }
 
-function waitForTabComplete(tabId, timeoutMs = 25000) {
+function navigateAndWaitComplete(tabId, actionFn, timeoutMs = 25000) {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
+    let settled = false;
+    let sawLoading = false;
+    const cleanup = () => {
+      clearTimeout(timer);
       chrome.tabs.onUpdated.removeListener(onUpdated);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error("TAB_LOAD_TIMEOUT: Gemini 页面加载超时"));
+    }, timeoutMs);
+
+    const onUpdated = (updatedTabId, info) => {
+      if (updatedTabId !== tabId) return;
+      if (info.status === "loading") {
+        sawLoading = true;
+        return;
+      }
+      if (info.status === "complete" && sawLoading) {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve();
+      }
+    };
+
+    chrome.tabs.onUpdated.addListener(onUpdated);
+    Promise.resolve()
+      .then(() => actionFn())
+      .catch((err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      });
+  });
+}
+
+function waitForExistingTabComplete(tabId, timeoutMs = 25000) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(onUpdated);
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(new Error("TAB_LOAD_TIMEOUT: Gemini 页面加载超时"));
     }, timeoutMs);
 
     const onUpdated = (updatedTabId, info) => {
       if (updatedTabId === tabId && info.status === "complete") {
-        clearTimeout(timer);
-        chrome.tabs.onUpdated.removeListener(onUpdated);
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve();
       }
     };
 
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.get(tabId, (tab) => {
-      if (chrome.runtime.lastError) return;
+      if (chrome.runtime.lastError || settled) return;
       if (tab && tab.status === "complete") {
-        clearTimeout(timer);
-        chrome.tabs.onUpdated.removeListener(onUpdated);
+        settled = true;
+        cleanup();
         resolve();
       }
     });
   });
 }
 
-async function waitForContentScript(tabId, retries = 15) {
+async function waitForContentScript(tabId, retries = 20) {
   for (let i = 0; i < retries; i++) {
     try {
       const res = await chrome.tabs.sendMessage(tabId, { type: "PING" });
@@ -126,16 +191,19 @@ async function waitForContentScript(tabId, retries = 15) {
     } catch {
       // 内容脚本可能尚未就绪
     }
-    await new Promise((r) => setTimeout(r, 400));
+    await new Promise((r) => setTimeout(r, 350));
   }
   throw new Error("CONTENT_SCRIPT_UNREACHABLE: 请确认专用标签页停留在 https://gemini.google.com 且已登录");
 }
 
 async function getOrPrepareDedicatedTab(conversationUrl) {
   const targetUrl = conversationUrl || GEMINI_HOME;
-  const { dedicatedTabId } = await chrome.storage.session.get("dedicatedTabId");
+  const sessionData = await chrome.storage.session.get(["dedicatedTabId", "tabNeedsReset"]);
+  const { dedicatedTabId, tabNeedsReset } = sessionData;
 
   let tab = null;
+  let justCreated = false;
+
   if (dedicatedTabId) {
     try {
       tab = await chrome.tabs.get(dedicatedTabId);
@@ -150,20 +218,32 @@ async function getOrPrepareDedicatedTab(conversationUrl) {
       tab = existing[0];
     } else {
       tab = await chrome.tabs.create({ url: targetUrl, active: false });
+      justCreated = true;
     }
     await chrome.storage.session.set({ dedicatedTabId: tab.id });
   }
 
   const currentUrl = tab.url || "";
-  const needNavigate = conversationUrl
-    ? currentUrl !== conversationUrl
-    : currentUrl !== GEMINI_HOME;
 
-  if (needNavigate) {
-    await chrome.tabs.update(tab.id, { url: targetUrl });
-    await waitForTabComplete(tab.id);
+  if (justCreated) {
+    await waitForExistingTabComplete(tab.id);
+  } else if (!conversationUrl) {
+    // 新对话任务强制重置到干净的 GEMINI_HOME，彻底避免残留生成/串台
+    if (currentUrl === GEMINI_HOME) {
+      await navigateAndWaitComplete(tab.id, () => chrome.tabs.reload(tab.id));
+    } else {
+      await navigateAndWaitComplete(tab.id, () => chrome.tabs.update(tab.id, { url: GEMINI_HOME }));
+    }
+  } else if (currentUrl !== conversationUrl) {
+    await navigateAndWaitComplete(tab.id, () => chrome.tabs.update(tab.id, { url: conversationUrl }));
+  } else if (tabNeedsReset) {
+    await navigateAndWaitComplete(tab.id, () => chrome.tabs.reload(tab.id));
   } else {
-    await waitForTabComplete(tab.id);
+    await waitForExistingTabComplete(tab.id);
+  }
+
+  if (tabNeedsReset) {
+    await chrome.storage.session.set({ tabNeedsReset: false });
   }
 
   const freshTab = await chrome.tabs.get(tab.id);
@@ -187,6 +267,7 @@ async function handleRunTask(msg) {
       prompt: msg.prompt,
       bundleName: msg.bundleName,
       bundleText: msg.bundleText,
+      isFollowUp: Boolean(msg.conversationUrl),
       mode: msg.mode || "current",
       selectors: msg.selectors,
       timeoutMs: msg.timeoutMs || 900000,
@@ -236,20 +317,44 @@ async function handleCancelTask(msg) {
       jobId,
       selectors: msg.selectors,
     });
+    const stopClicked = Boolean(res?.stopClicked);
+    if (!stopClicked) {
+      // 未命中网页停止按钮时标记并强制刷新标签页，物理中断失控生成，防止后续任务串台
+      await chrome.storage.session.set({ tabNeedsReset: true });
+      sendWs({
+        type: "CANCEL_ACK",
+        jobId,
+        stopClicked: false,
+        note: `${res?.note || "ABORTED_NO_STOP_BUTTON"}_TAB_RELOADED`,
+      });
+      chrome.tabs.reload(tabId).catch(() => {});
+      return;
+    }
+
     sendWs({
       type: "CANCEL_ACK",
       jobId,
-      stopClicked: Boolean(res?.stopClicked),
+      stopClicked: true,
       note: res?.note,
     });
   } catch (err) {
+    await chrome.storage.session.set({ tabNeedsReset: true });
     sendWs({
       type: "CANCEL_ACK",
       jobId,
       stopClicked: false,
       note: err instanceof Error ? err.message : String(err),
     });
+    chrome.tabs.reload(tabId).catch(() => {});
   }
+}
+
+function normalizeExtractedMarkdown(text) {
+  if (typeof text !== "string") return null;
+  return text
+    .replace(/\r\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 async function extractMarkdownFromMainWorld(tabId) {
@@ -262,27 +367,42 @@ async function extractMarkdownFromMainWorld(tabId) {
 
       const origWriteText = navigator.clipboard?.writeText?.bind(navigator.clipboard);
       const origWrite = navigator.clipboard?.write?.bind(navigator.clipboard);
-      let captured = null;
+
+      let resolveCaptured = null;
+      const capturedPromise = new Promise((resolve) => {
+        resolveCaptured = resolve;
+      });
+      const finish = (val) => {
+        if (resolveCaptured) {
+          const fn = resolveCaptured;
+          resolveCaptured = null;
+          fn(val);
+        }
+      };
 
       if (navigator.clipboard) {
         navigator.clipboard.writeText = async (text) => {
-          captured = text;
+          finish(typeof text === "string" ? text : String(text || ""));
         };
         navigator.clipboard.write = async (items) => {
           for (const item of items) {
             if (item.types.includes("text/plain")) {
               const blob = await item.getType("text/plain");
-              captured = await blob.text();
+              finish(await blob.text());
+              return;
             }
           }
+          finish(null);
         };
       }
 
+      const fallbackTimer = setTimeout(() => finish(null), 1500);
+
       try {
         btn.click();
-        await new Promise((r) => setTimeout(r, 250));
-        return captured;
+        return await capturedPromise;
       } finally {
+        clearTimeout(fallbackTimer);
         btn.removeAttribute("data-gb-copy-target");
         if (navigator.clipboard) {
           if (origWriteText) navigator.clipboard.writeText = origWriteText;
@@ -291,7 +411,7 @@ async function extractMarkdownFromMainWorld(tabId) {
       }
     },
   });
-  return results?.[0]?.result ?? null;
+  return normalizeExtractedMarkdown(results?.[0]?.result ?? null);
 }
 
 chrome.tabs.onRemoved.addListener((removedTabId) => {
@@ -349,6 +469,29 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         hasToken: Boolean(settings.token),
       });
     });
+    return true;
+  }
+
+  if (msg.type === "POPUP_BIND_EXTENSION") {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      sendResponse({ ok: false, error: "扩展尚未连接到 Hub，请先保存 Token 并建立连接" });
+      return false;
+    }
+    if (pendingBindResolver) {
+      sendResponse({ ok: false, error: "已有绑定请求正在处理，请稍候" });
+      return false;
+    }
+    const timer = setTimeout(() => {
+      if (pendingBindResolver) {
+        pendingBindResolver = null;
+        sendResponse({ ok: false, error: "绑定超时，请确认 Hub 为 0.5.0+" });
+      }
+    }, 3000);
+    pendingBindResolver = (ack) => {
+      clearTimeout(timer);
+      sendResponse(ack);
+    };
+    sendWs({ type: "BIND_EXTENSION_ID" });
     return true;
   }
 

@@ -6,7 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { bundlePaths, collectGitDiff } from "./bundler.js";
-import { getOrCreateToken, loadConfig } from "./config.js";
+import { BRIDGE_VERSION, getOrCreateToken, loadConfig } from "./config.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const config = loadConfig();
@@ -70,17 +70,42 @@ function hubRequest(
   });
 }
 
-async function isHubAlive(): Promise<boolean> {
+async function getHubHealth(): Promise<Record<string, unknown> | null> {
   try {
     const res = await hubRequest("GET", "/health", undefined, 1500);
-    return res.status === 200 && res.data.ok === true;
+    if (res.status === 200 && res.data.ok === true) {
+      return res.data;
+    }
+    return null;
   } catch {
-    return false;
+    return null;
   }
 }
 
 async function ensureHubRunning(): Promise<void> {
-  if (await isHubAlive()) return;
+  const health = await getHubHealth();
+  if (health) {
+    // 若 Hub 版本与当前 MCP 版本不一致且处于空闲态，尝试平滑重启至新版本
+    const hubVer = typeof health.version === "string" ? health.version : "legacy";
+    const isIdle = !health.currentRunningJobId && Number(health.queueLength || 0) === 0;
+    if (hubVer !== BRIDGE_VERSION && isIdle) {
+      try {
+        const stopRes = await hubRequest("POST", "/shutdown", {}, 2000);
+        if (stopRes.status === 200) {
+          for (let i = 0; i < 12; i++) {
+            await new Promise((r) => setTimeout(r, 150));
+            if (!(await getHubHealth())) break;
+          }
+        } else {
+          return;
+        }
+      } catch {
+        return;
+      }
+    } else {
+      return;
+    }
+  }
 
   const hubScript = path.resolve(__dirname, "hub.js");
   const child = spawn(process.execPath, [hubScript], {
@@ -93,19 +118,24 @@ async function ensureHubRunning(): Promise<void> {
 
   for (let i = 0; i < 20; i++) {
     await new Promise((r) => setTimeout(r, 250));
-    if (await isHubAlive()) return;
+    if (await getHubHealth()) return;
   }
   throw new Error(`无法启动本地 Hub（端口 127.0.0.1:${config.port}）`);
 }
 
 function formatJobOutput(data: Record<string, unknown>, extraNote?: string): string {
   const status = String(data.status || "unknown");
+  const bundleSummary =
+    typeof data.bundleSummary === "string" && data.bundleSummary
+      ? data.bundleSummary
+      : extraNote || "";
+
   if (status === "completed") {
     const header = [
       data.activeMode ? `[mode: ${data.activeMode}]` : "",
-      data.elapsedSeconds ? `[elapsed: ${data.elapsedSeconds}s]` : "",
+      data.elapsedSeconds !== undefined ? `[elapsed: ${data.elapsedSeconds}s]` : "",
       data.conversationUrl ? `[conversation_url: ${data.conversationUrl}]` : "",
-      extraNote || "",
+      bundleSummary,
     ]
       .filter(Boolean)
       .join("\n");
@@ -114,6 +144,7 @@ function formatJobOutput(data: Record<string, unknown>, extraNote?: string): str
   if (status === "queued" || status === "running") {
     return [
       `任务仍在 Gemini 网页端执行（status: ${status}, phase: ${data.phase || "unknown"}, elapsed: ${data.elapsedSeconds ?? 0}s${data.activeMode ? `, mode: ${data.activeMode}` : ""}）。`,
+      ...(bundleSummary ? [bundleSummary] : []),
       `请继续调用 gemini_poll(job_id="${data.jobId}", wait_seconds=45) 获取结果，或调用 gemini_cancel(job_id="${data.jobId}") 中止任务。`,
     ].join("\n");
   }
@@ -125,7 +156,7 @@ function formatJobOutput(data: Record<string, unknown>, extraNote?: string): str
 
 const server = new McpServer({
   name: "gemini-bridge",
-  version: "0.4.0",
+  version: BRIDGE_VERSION,
 });
 
 server.tool(
@@ -153,13 +184,14 @@ server.tool(
     if (files && files.length > 0) {
       const bundled = bundlePaths(files);
       bundleText = bundled.bundleText;
-      bundleNote = `[bundled: ${bundled.includedFiles.length} files, skipped: ${bundled.skippedFiles.length}${bundled.truncated ? ", truncated" : ""}]`;
+      bundleNote = `[bundled: ${bundled.includedFiles.length} files (${Math.round(bundled.totalBytes / 1024)}KB), skipped: ${bundled.skippedFiles.length}${bundled.truncated ? ", truncated" : ""}]`;
     }
 
     const res = await hubRequest("POST", "/jobs", {
       prompt,
       bundleName: "context-bundle.md",
       bundleText,
+      bundleSummary: bundleNote,
       mode,
       conversationUrl: conversation_url,
       waitSeconds: wait_seconds,
@@ -182,33 +214,54 @@ server.tool(
     extra_files: z.array(z.string()).optional().describe("可选：补充上下文文件或目录路径"),
     mode: ModeSchema,
     conversation_url: z.string().url().optional().describe("可选：复用已有方案讨论线程的 URL"),
+    wait_seconds: z.number().int().min(5).max(60).default(45).describe("本次同步等待秒数，超时返回 job_id 供分段轮询"),
     timeout_seconds: z.number().int().min(60).max(1800).default(900).describe("网页端总超时上限（秒），默认 900 秒"),
   },
-  async ({ repo_path, diff_range, focus, extra_files, mode, conversation_url, timeout_seconds }) => {
+  async ({
+    repo_path,
+    diff_range,
+    focus,
+    extra_files,
+    mode,
+    conversation_url,
+    wait_seconds,
+    timeout_seconds,
+  }) => {
     await ensureHubRunning();
 
-    const diff = collectGitDiff(repo_path, diff_range);
-    if (!diff.trim()) {
+    const diffRes = collectGitDiff(repo_path, diff_range);
+    if (!diffRes.diff.trim()) {
       return { content: [{ type: "text", text: "未检测到 git diff 变更，无需审查。" }] };
     }
 
-    let bundleText = `# Git Diff (${diff_range || "HEAD"})\n\n\`\`\`diff\n${diff}\n\`\`\`\n\n`;
+    let bundleText = `# Git Diff (${diff_range || "HEAD"})\n\n\`\`\`diff\n${diffRes.diff}\n\`\`\`\n\n`;
+    const summaryParts = [
+      `diff: ${Math.max(1, Math.round(diffRes.includedBytes / 1024))}KB${diffRes.truncated ? " (truncated)" : ""}`,
+    ];
+
     if (extra_files && extra_files.length > 0) {
-      bundleText += bundlePaths(extra_files, 300 * 1024).bundleText;
+      const extra = bundlePaths(extra_files, 300 * 1024);
+      bundleText += extra.bundleText;
+      summaryParts.push(
+        `extra: ${extra.includedFiles.length} files, skipped: ${extra.skippedFiles.length}${extra.truncated ? ", truncated" : ""}`
+      );
     }
+
+    const bundleNote = `[bundled: ${summaryParts.join("; ")}]`;
 
     const res = await hubRequest("POST", "/jobs", {
       prompt: `请对附件中的 Git Diff 进行代码审查。\n审查要求：${focus}\n请按严重程度（高/中/低）给出具体文件位置、问题原因与修改建议。`,
       bundleName: "git-diff-review.md",
       bundleText,
+      bundleSummary: bundleNote,
       mode,
       conversationUrl: conversation_url,
-      waitSeconds: 45,
+      waitSeconds: wait_seconds,
       timeoutSeconds: timeout_seconds,
     });
 
     return {
-      content: [{ type: "text", text: formatJobOutput(res.data) }],
+      content: [{ type: "text", text: formatJobOutput(res.data, bundleNote) }],
     };
   }
 );
@@ -271,8 +324,14 @@ server.tool(
   async () => {
     await ensureHubRunning();
     const res = await hubRequest("GET", "/health");
+    const hubVer = typeof res.data.version === "string" ? res.data.version : "legacy";
+    const enriched = {
+      ...res.data,
+      mcpVersion: BRIDGE_VERSION,
+      versionMatch: hubVer === BRIDGE_VERSION,
+    };
     return {
-      content: [{ type: "text", text: JSON.stringify(res.data, null, 2) }],
+      content: [{ type: "text", text: JSON.stringify(enriched, null, 2) }],
     };
   }
 );

@@ -6,8 +6,9 @@
 
 - **零重依赖**：服务端只有 3 个运行时依赖，不需要 Playwright，也没有需要原生编译的包。
 - **macOS / Windows 通用**：两端使用同一套代码，运行数据统一保存在 `~/.gemini-bridge/`。
-- **选择器可热修**：Gemini 网页改版时只需修改 `selectors.json`，不用改代码或重新编译。
+- **选择器可热修**：内置主流 Gemini 网页控件选择器（含“思考等级”二级子菜单）；网页改版时只需修改 `selectors.json`，不用改代码或重新编译。
 - **扩展端免打包**：Chrome 扩展使用原生 JS，修改后重新加载扩展即可生效。
+- **自动版本对齐与冷启动脚本**：MCP 端检测到空闲旧版 Hub 会自动平滑重启；同时提供跨平台 Hub 启停脚本，支持彻底退出后一键冷启动。
 
 ## 工作方式
 
@@ -21,32 +22,38 @@ mcp-stdio.js ──HTTP──▶ 本地 Hub（127.0.0.1:19222，FIFO 串行队�
                       Chrome 扩展 ──▶ Gemini 网页标签页
 ```
 
-- 调用工具时，MCP 进程会先检测本地 Hub，Hub 未运行则在后台自动拉起。Hub 是单实例，多个客户端共用同一个。
+- 调用工具时，MCP 进程会先检测本地 Hub，Hub 未运行则在后台自动拉起；若检测到 Hub 版本与当前 MCP 不一致且处于空闲态，会自动调用 `/shutdown` 平滑重启到新版本。Hub 是单实例，多个客户端共用同一个。
 - 任务在 Hub 中排队，按先后顺序逐个交给扩展处理。同一时间只有一个任务占用 Gemini 标签页。
-- 扩展复用或新建一个 Gemini 标签页，把本地文件打包成 Markdown 上传，填入提示词并发送，等回复结束后通过 Copy 按钮取出原生 Markdown。
-- 执行过程中，扩展会定期上报任务阶段（例如准备标签页、思考中、生成中），`gemini_poll` 返回进度时带有当前阶段和已用时间。
-- 回复的开头会标注使用的模式、已用时间和对话 URL，其中对话 URL 可以作为 `conversation_url` 参数续接这段对话。
-- 网页端出错时，任务失败并返回错误标识，常见错误见下文。
+- 扩展复用或新建一个 Gemini 标签页（每次新对话都会强制重置到干净的 `/app` 页面，防止跨任务串台），把本地文件打包成 Markdown 上传，填入提示词并发送，等回复结束后通过对应回复容器内的 Copy 按钮取出原生 Markdown。
+- 执行过程中，扩展会定期上报任务阶段（例如准备标签页、生成状态 `[resp=1/0, len=..., stop=1]`），`gemini_poll` 返回进度时带有当前阶段、已用时间和打包摘要。
+- 回复的开头会标注使用的模式、已用时间、对话 URL 和文件打包摘要（`[bundled: ...]`，跨 `gemini_poll` 轮询保留），其中对话 URL 可以作为 `conversation_url` 参数续接这段对话。
 - 同步等待超过 `wait_seconds` 时，工具会先返回 `job_id`，之后用 `gemini_poll` 获取结果。
-- 任务执行过程中可以调用 `gemini_cancel` 中止。中止运行中的任务时，扩展会点击网页上的停止按钮，页面释放后队列中的下一个任务才会开始。
+- 任务执行过程中可以调用 `gemini_cancel` 中止。中止运行中的任务时，扩展会点击网页上的停止按钮（未命中停止按钮时强制刷新标签页兜底），确保页面锁释放后再执行队列中的下一个任务。
 
 ## 目录结构
 
 ```
 gemini-bridge-mcp/
-├── build.sh              # 一键同步依赖并编译
+├── build.sh                  # 一键同步依赖并编译（macOS / Linux / Git Bash）
+├── start-hub.sh              # 本地 Hub 启动/重启/停止脚本（macOS / Linux / Git Bash）
+├── start-hub.cmd             # 本地 Hub 启动/重启/停止脚本（Windows CMD / PowerShell）
 ├── package.json
 ├── tsconfig.json
+├── scripts/
+│   └── hub.mjs               # 跨平台 Hub 管理脚本（start / restart / stop / status）
+├── skills/
+│   └── gemini-bridge-thinking/
+│       └── SKILL.md          # Antigravity 配套路由与使用规范 Skill
 ├── src/
-│   ├── config.ts         # 跨平台配置目录、Token、选择器热加载
-│   ├── bundler.ts        # 目录打包、基础过滤、密钥脱敏、git diff 采集
-│   ├── hub.ts            # 单实例本地 Hub（HTTP + WS + FIFO 队列 + Job 管理）
-│   └── mcp-stdio.ts      # 薄 stdio MCP 入口（自动拉起/复用 Hub，暴露 5 个工具）
+│   ├── config.ts             # 跨平台配置目录、Token、默认选择器与热加载
+│   ├── bundler.ts            # 目录打包、防 OOM/二进制过滤、密钥脱敏、git diff 采集与截断
+│   ├── hub.ts                # 单实例本地 Hub（HTTP + WS + FIFO 队列 + Job 管理 + /shutdown）
+│   └── mcp-stdio.ts          # 薄 stdio MCP 入口（自动拉起/版本对齐 Hub，暴露 5 个工具）
 └── extension/
     ├── manifest.json
-    ├── background.js     # WS 保活重连、专用标签页管理、MAIN 世界剪贴板拦截
-    ├── content.js        # 文件粘贴上传、状态机判稳、DOM 驱动
-    ├── popup.html        # Token 填写、状态展示、Extension ID 展示
+    ├── background.js         # WS 保活重连、专用标签页管理、MAIN 世界剪贴板拦截、白名单绑定
+    ├── content.js            # 文件粘贴上传、状态机判稳、DOM 驱动与二级模式切换
+    ├── popup.html            # Token 填写、状态展示、Extension ID 一键绑定白名单
     └── popup.js
 ```
 
@@ -59,50 +66,76 @@ gemini-bridge-mcp/
 
 ### 2. 构建项目
 
+macOS / Linux / Git Bash：
+
 ```bash
 git clone https://github.com/duoml/gemini-bridge-mcp.git
 cd gemini-bridge-mcp
 ./build.sh
 ```
 
-`build.sh` 会依次执行 `npm install` 和 `npm run build`，编译结果输出到 `dist/`。Windows 上如果没有 bash 环境（Git Bash 或 WSL），可以直接运行这两条命令。
+Windows（PowerShell / CMD，若系统策略限制 `npm.ps1` 请使用 `npm.cmd`）：
 
-### 3. 生成配置和 Token
+```powershell
+git clone https://github.com/duoml/gemini-bridge-mcp.git
+cd gemini-bridge-mcp
+npm.cmd install
+npm.cmd run build
+```
+
+编译产物输出到 `dist/`。
+
+### 3. 启动 Hub 并查看 Token（含彻底退出后冷启动脚本）
 
 运行数据保存在 `~/.gemini-bridge/` 下，缺少的文件会在用到时自动生成：
 
 | 文件 | 内容 | 生成时机 |
 | --- | --- | --- |
 | `auth.json` | Hub 的访问 Token | 首次启动 Hub |
-| `config.json` | 端口、扩展白名单、请求间隔、任务超时 | 首次启动 Hub |
+| `config.json` | 端口、扩展白名单、请求间隔、任务超时、空闲退出 | 首次启动 Hub |
 | `selectors.json` | Gemini 网页的 CSS 选择器 | 首次向扩展下发任务 |
 
-启动一次 Hub 并查看 Token。
+使用内置的 Hub 管理脚本完成冷启动、重启、停止或状态查看：
 
-macOS / Linux：
+macOS / Linux / Git Bash：
 
 ```bash
-node dist/hub.js &
+./start-hub.sh            # 冷启动后台 Hub（若已在运行则仅输出状态）
+./start-hub.sh restart    # 彻底退出旧 Hub 后重新冷启动（升级代码后常用）
+./start-hub.sh stop       # 优雅退出 Hub（有运行中任务时加 --force）
+./start-hub.sh status     # 查看 Hub 健康状态 JSON
 cat ~/.gemini-bridge/auth.json
 ```
 
-Windows（PowerShell）：
+Windows（PowerShell / CMD）：
 
 ```powershell
-Start-Process node -ArgumentList "dist\hub.js" -WindowStyle Hidden
+.\start-hub.cmd           # 冷启动后台 Hub（若已在运行则仅输出状态）
+.\start-hub.cmd restart   # 彻底退出旧 Hub 后重新冷启动
+.\start-hub.cmd stop      # 优雅退出 Hub（有运行中任务时加 --force）
+.\start-hub.cmd status    # 查看 Hub 健康状态 JSON
 Get-Content "$env:USERPROFILE\.gemini-bridge\auth.json"
 ```
 
-这个 Hub 可以保持运行，也可以直接结束，MCP 进程调用工具时会自动重新拉起。
+也可以通过 npm 脚本或直接用 node 调用：
+
+```bash
+node scripts/hub.mjs start     # 等价于 npm run hub:start
+node scripts/hub.mjs restart   # 等价于 npm run hub:restart
+node scripts/hub.mjs stop      # 等价于 npm run hub:stop
+node scripts/hub.mjs status    # 等价于 npm run hub:status
+```
+
+> 说明：平时即使手动 `stop` 彻底退出 Hub（或系统重启后），下次 MCP 客户端调用任意工具时也会自动冷拉起 Hub；但**首次配对 Chrome 扩展**、**系统重启后希望扩展提前在线**、或**编译升级后希望立刻切换新 Hub** 时，直接执行上述脚本即可。
 
 ### 4. 在 Chrome 中加载扩展并配对
 
 1. 打开 `chrome://extensions/`，开启右上角的“开发者模式”。
 2. 点击“加载已解压的扩展程序”，选择本项目的 `extension/` 目录。
 3. 点击工具栏中的 Gemini Bridge 图标，把 `auth.json` 中的 `token` 粘贴到输入框，点击“保存并重连”。状态显示 `connected` 即配对成功。
-4. （推荐）把弹窗中显示的 Extension ID 填入 `~/.gemini-bridge/config.json` 的 `allowedExtensionIds` 数组，只允许这个扩展连接 Hub。
+4. （推荐）配对成功后，在扩展弹窗中直接点击 **“绑定 ID 到白名单”**，自动将当前 Extension ID 写入 `~/.gemini-bridge/config.json` 的 `allowedExtensionIds`（也可手动编辑该文件）。
 
-### 5. 接入 MCP 客户端
+### 5. 接入 MCP 客户端（及可选配套 Skill）
 
 以 Antigravity 为例，在全局 `mcp_config.json` 中添加服务：
 
@@ -137,15 +170,17 @@ Windows：
 }
 ```
 
+**（可选）安装 Antigravity Skill**：将 `skills/gemini-bridge-thinking/SKILL.md` 复制到 `~/.gemini/config/skills/gemini-bridge-thinking/SKILL.md`，即可启用智能路由、零预读传文件与异步轮询规范。
+
 其他支持 stdio 的 MCP 客户端按相同的方式配置即可。
 
 ### 6. 验收测试
 
 在 MCP 客户端中刷新 MCP Servers，然后依次执行：
 
-1. 调用 `gemini_health`，确认 `ok: true`、`extensionConnected: true`。
-2. 调用 `gemini_ask`，传入项目里的 1 个文件，观察 Chrome 后台标签页自动完成上传与回复。
-3. 发送一个耗时较长的任务，在它返回 `job_id` 后调用 `gemini_cancel`，确认 Gemini 标签页的生成立即停止。再发送一个新任务，确认可以正常执行。
+1. 调用 `gemini_health`，确认 `ok: true`、`extensionConnected: true`、`versionMatch: true`。
+2. 调用 `gemini_ask`，传入项目里的 1 个文件，观察 Chrome 后台标签页自动完成上传与回复，并返回 `[bundled: ...]` 摘要。
+3. 发送一个耗时较长的任务，在它返回 `job_id` 后调用 `gemini_cancel`，确认 Gemini 标签页的生成立即停止。再发送一个新任务，确认可以正常执行且无串台。
 
 ## 工具说明
 
@@ -155,7 +190,7 @@ Windows：
 | `gemini_review` | 采集 Git 仓库的 diff 交给 Gemini 做代码审查，可以附加参考文件 |
 | `gemini_poll` | 查询任务的最新进度或最终结果 |
 | `gemini_cancel` | 中止正在网页端执行的任务，也可以同时取消队列中排队的任务 |
-| `gemini_health` | 查看本地 Hub、当前运行的任务、队列长度和 Chrome 扩展的连接状态 |
+| `gemini_health` | 查看本地 Hub 版本、进程 PID、当前运行任务、队列长度和 Chrome 扩展的连接状态 |
 
 ### gemini_ask
 
@@ -168,7 +203,7 @@ Windows：
 | `wait_seconds` | 否 | 本次同步等待的秒数，范围 5–60，默认 45。超时后转为异步任务 |
 | `timeout_seconds` | 否 | 任务的总超时上限，范围 60–1800，默认 900 秒（15 分钟） |
 
-`thinking`、`pro` 和 `fast` 三种模式需要先在 `~/.gemini-bridge/selectors.json` 中配置 Gemini 页面的模型切换控件，配置方法见下文的“selectors.json”一节。
+`thinking`、`pro` 和 `fast` 三种模式已内置默认选择器与关键词（兼容 Gemini 一级模型菜单及“思考等级”二级子菜单）；如果遇到账号 UI 差异，可通过 `~/.gemini-bridge/selectors.json` 热修。
 
 ### gemini_review
 
@@ -180,9 +215,10 @@ Windows：
 | `extra_files` | 否 | 补充上下文的文件或目录 |
 | `mode` | 否 | 与 `gemini_ask` 相同 |
 | `conversation_url` | 否 | 要复用的讨论对话 URL |
+| `wait_seconds` | 否 | 本次同步等待的秒数，范围 5–60，默认 45。超时后转为异步任务 |
 | `timeout_seconds` | 否 | 任务的总超时上限，范围 60–1800，默认 900 秒 |
 
-没有检测到 diff 时，`gemini_review` 会直接返回“未检测到 git diff 变更，无需审查”。
+没有检测到 diff 时，`gemini_review` 会直接返回“未检测到 git diff 变更，无需审查”。单个 diff 超过 512 KB 时会自动按行安全截断，并在返回的 `[bundled: diff: ...]` 摘要中标注 `(truncated)`。
 
 ### gemini_poll
 
@@ -198,7 +234,7 @@ Windows：
 | `job_id` | 否 | 要取消的任务 ID。不传时，取消当前正在执行的任务 |
 | `clear_queue` | 否 | 设为 `true` 时，同时取消队列中所有等待执行的任务，默认 `false` |
 
-取消运行中的任务时，Hub 会先等扩展点击网页上的停止按钮，再处理队列中的下一个任务，避免下一个任务遇到还没有释放的页面。如果扩展在 4 秒内没有确认，任务同样会被标记为已取消，返回结果中会注明 `CANCEL_ACK_TIMEOUT`。
+取消运行中的任务时，Hub 会先等扩展点击网页上的停止按钮（若未命中停止按钮，扩展会强制重载专用标签页兜底），再处理队列中的下一个任务，避免下一个任务遇到尚未释放的页面。如果扩展在 8 秒内没有确认，任务同样会被标记为已取消，返回结果中会注明 `CANCEL_ACK_TIMEOUT`。
 
 ### gemini_health
 
@@ -207,10 +243,19 @@ Windows：
 | 字段 | 含义 |
 | --- | --- |
 | `ok` | Hub 是否正常运行 |
+| `version` | 当前运行中的 Hub 版本 |
+| `mcpVersion` | 当前 MCP 进程版本 |
+| `versionMatch` | Hub 与 MCP 版本是否一致 |
+| `pid` | Hub 进程 PID |
+| `port` | Hub 监听端口 |
+| `startedAt` | Hub 启动时间（ISO 8601） |
 | `extensionConnected` | Chrome 扩展是否已连接到 Hub |
+| `connectedExtensionId` | 当前已连接的 Chrome 扩展 ID（未连接时为 `null`） |
+| `allowedExtensionIdsCount` | 已配置的扩展白名单数量 |
 | `currentRunningJobId` | 正在执行的任务 ID，没有时为 `null` |
 | `queueLength` | 正在排队等待的任务数 |
 | `defaultTaskTimeoutSeconds` | 任务的默认超时上限（秒） |
+| `idleShutdownSeconds` | 空闲自动退出时长（秒，`0` 表示关闭） |
 
 ## 配置说明
 
@@ -223,18 +268,20 @@ Windows：
   "port": 19222,
   "allowedExtensionIds": [],
   "minIntervalMs": 3000,
-  "taskTimeoutMs": 900000
+  "taskTimeoutMs": 900000,
+  "idleShutdownMs": 0
 }
 ```
 
 | 字段 | 说明 |
 | --- | --- |
-| `port` | Hub 的监听端口，只绑定 `127.0.0.1`。可以用环境变量 `GEMINI_BRIDGE_PORT` 覆盖，在 `config.json` 已存在时生效 |
-| `allowedExtensionIds` | 允许连接 Hub 的 Chrome 扩展 ID，留空表示不校验扩展 ID |
+| `port` | Hub 的监听端口，只绑定 `127.0.0.1`。可以用环境变量 `GEMINI_BRIDGE_PORT` 覆盖 |
+| `allowedExtensionIds` | 允许连接 Hub 的 Chrome 扩展 ID，留空表示不校验扩展 ID；可在扩展弹窗中一键绑定 |
 | `minIntervalMs` | 两次网页请求之间的最小间隔，用于降低网页端风控的触发概率 |
 | `taskTimeoutMs` | 任务的默认超时上限（毫秒），默认 `900000`（15 分钟）。单个任务可以通过 `timeout_seconds` 参数覆盖 |
+| `idleShutdownMs` | 空闲自动退出时长（毫秒），默认 `0`（不自动退出）。设为正数（例如 `1800000`）时，Hub 在无 HTTP 活动且队列为空超过该时长后会自动退出，下次调用 MCP 时再自动冷启动 |
 
-已有的 `config.json` 中没有 `taskTimeoutMs` 时，会自动使用默认值。
+已有的 `config.json` 中缺少新增字段时，会自动回退到默认值。
 
 ### selectors.json
 
@@ -245,15 +292,16 @@ Windows：
 | `textbox` | 输入框 |
 | `sendButton` | 发送按钮 |
 | `stopButton` | 停止生成按钮 |
-| `responseContainer` | 回复内容的容器 |
-| `copyButton` | 回复下方的 Copy 按钮 |
+| `userQuery` | 用户提问气泡容器（用于隔离 Copy 按钮，避免误复制提示词） |
+| `responseContainer` | 回复内容的容器（优先 `model-response`） |
+| `copyButton` | 回复容器内的 Copy 按钮 |
 | `fileInput` | 文件上传使用的 `input[type="file"]` |
+| `attachmentChip` | 附件上传完成后的预览芯片/移除按钮 |
 | `modelPickerButton` | 输入框附近的模型切换按钮 |
-| `modelKeywords` | 各模式在切换菜单中对应的匹配关键词，分为 `thinking`、`pro`、`fast` 三组 |
 | `modelOption` | 切换菜单中的选项 |
-| `thinkingIndicator` | 网页端处于思考状态时的指示元素 |
-
-`modelPickerButton`、`modelKeywords`、`modelOption` 和 `thinkingIndicator` 的默认值是空的。使用 `thinking`、`pro` 或 `fast` 模式之前，需要在 Gemini 页面打开 DevTools，查看对应控件的选择器并填写进去。`thinkingIndicator` 留空时，任务是否完成改为根据停止按钮判断。
+| `thinkingIndicator` | 网页端处于思考状态时的指示元素（默认留空 `[]`，改由 `stopButton` 与正文判稳共同判断） |
+| `modelKeywords` | 各模式在一级菜单中的匹配关键词，分为 `thinking`、`pro`、`fast` 三组 |
+| `modelSubmenuKeywords` | 各模式在“思考等级”二级子菜单中的匹配关键词，分为 `thinking`、`pro`、`fast` 三组 |
 
 默认值定义在 `src/config.ts` 的 `DEFAULT_SELECTORS` 中。Hub 每次下发任务时都会重新读取这个文件，修改后在下一次请求立即生效。
 
@@ -261,10 +309,11 @@ Windows：
 
 `files` 和 `extra_files` 会先在本机打包成一份 Markdown，再随提示词一起发送。打包时会：
 
-- 跳过二进制文件，以及 `.git`、`node_modules`、`dist`、`build` 等常见构建目录。
+- 自动跳过符号链接、二进制文件（仅读取前 4 KB 探测，避免大文件占内存），以及 `.git`、`node_modules`、`dist`、`build` 等常见构建目录。
 - 跳过 `.env*`、证书和私钥文件、`auth.json` 等敏感文件。
-- 对 Google API Key、`sk-` 开头的 Key、GitHub Token、私钥块等常见格式做脱敏。
-- 受大小上限约束，超出上限的文件不会被发送：`gemini_ask` 为 512 KB，`gemini_review` 的附加文件为 300 KB。
+- 读盘前先校验文件体积：单个超出剩余预算的大文件会被单独跳过，不会阻断后续小文件的打包。
+- 对 Google API Key、`sk-` / `sk-proj-` / `sk-ant-` Key、GitHub Token（`ghp_` / `gho_` / `github_pat_`）、AWS Access Key（`AKIA...`）、Slack Token（`xox*-`）、Bearer JWT、数据库 DSN 密码及 PEM 私钥块做正则脱敏。
+- 受大小上限约束：`gemini_ask` 附件上限 512 KB，`gemini_review` 的 diff 上限 512 KB、附加文件上限 300 KB。
 
 脱敏基于有限的正则规则，无法识别所有密钥，请只传入任务需要的文件或目录。
 
@@ -273,11 +322,13 @@ Windows：
 | 返回内容中的标识 | 含义 | 处理方式 |
 | --- | --- | --- |
 | `EXTENSION_OFFLINE` | 扩展没有连接到 Hub | 确认 Chrome 正在运行、已粘贴 Token，并且扩展弹窗显示 `connected` |
-| `PAGE_BUSY` | Gemini 标签页上的上一个任务还没有释放 | 稍后重试。如果持续出现，刷新 Gemini 标签页 |
+| `EXTENSION_DISCONNECTED` | 任务执行期间扩展 WebSocket 断开 | 确认 Chrome 未关闭或重载扩展，稍后重试 |
+| `PAGE_BUSY` / `PAGE_STILL_GENERATING` | Gemini 标签页上的上一个任务尚未完全停止 | 调用 `gemini_cancel` 或稍后重试；持续出现时刷新专用标签页 |
 | `LOGIN_REQUIRED` | 专用标签页跳转到了 Google 登录页 | 在 Chrome 中登录 Google 账号后重试 |
 | `CONTENT_SCRIPT_UNREACHABLE` | 无法与 Gemini 页面通信 | 确认专用标签页停留在 `https://gemini.google.com` |
 | `SELECTOR_MISS_TEXTBOX` | 找不到输入框 | 可能是未登录或网页改版，检查 `selectors.json` |
-| `UNKNOWN_MODE_KEYWORDS`、`SELECTOR_MISS_MODEL_PICKER` | 没有配置模型切换相关的选择器或关键词 | 在 `selectors.json` 中补齐 `modelPickerButton`、`modelKeywords` 和 `modelOption` |
+| `MODEL_OPTION_NOT_FOUND` | 切换菜单中未命中目标模式关键词 | 查看报错中列出的菜单项文本，更新 `selectors.json` 的 `modelKeywords` / `modelSubmenuKeywords`，或先用 `mode="current"` |
+| `SEND_FAILED` | 点击发送后未检测到消息发出 | 检查报错中的 `boxLen` / `sendBtn` / `backdrop` 诊断信息，通常是菜单遮罩未关或输入框未聚焦 |
 | `WEB_TIMEOUT`、`GENERATION_TIMEOUT` | 网页端在超时上限内没有返回结果 | 调大 `timeout_seconds` 后重试 |
 
 ## 使用注意
@@ -290,6 +341,6 @@ Windows：
 
 ## 安全说明
 
-- Hub 只监听 `127.0.0.1`，HTTP 请求必须携带 Bearer Token。
+- Hub 只监听 `127.0.0.1`，HTTP 管理接口（除只读 `/health` 外）必须携带 Bearer Token。
 - 扩展通过 WebSocket 连接 Hub 时，需要同时通过 Token 校验和 Chrome 扩展来源校验；配置 `allowedExtensionIds` 后，还会进一步限定为指定的扩展 ID。
 - Token 保存在本机的 `~/.gemini-bridge/auth.json` 中，不要提交到代码仓库或分享给他人。

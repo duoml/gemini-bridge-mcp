@@ -51,6 +51,18 @@ function queryFirst(selectors, root = document) {
   return null;
 }
 
+function queryFirstGroup(selectors, root = document) {
+  for (const sel of selectors || []) {
+    try {
+      const list = root.querySelectorAll(sel);
+      if (list.length > 0) return Array.from(list);
+    } catch {
+      // 忽略无效选择器
+    }
+  }
+  return [];
+}
+
 function queryAll(selectors, root = document) {
   const seen = new Set();
   const out = [];
@@ -70,9 +82,15 @@ function queryAll(selectors, root = document) {
 }
 
 function isVisible(el) {
-  if (!el) return false;
+  if (!el || !el.isConnected) return false;
   const rect = el.getBoundingClientRect();
-  return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility !== "hidden";
+  if (rect.width <= 0 || rect.height <= 0) return false;
+  const style = getComputedStyle(el);
+  return style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0";
+}
+
+function isDisabled(el) {
+  return el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true";
 }
 
 function normalizeText(text) {
@@ -82,7 +100,10 @@ function normalizeText(text) {
 function matchesKeywords(text, keywords) {
   const lower = normalizeText(text).toLowerCase();
   if (!lower) return false;
-  return (keywords || []).some((kw) => lower.includes(String(kw).toLowerCase()));
+  return (keywords || []).some((kw) => {
+    const k = String(kw || "").trim().toLowerCase();
+    return k.length > 0 && lower.includes(k);
+  });
 }
 
 function reportProgress(jobId, phase, activeMode) {
@@ -91,14 +112,13 @@ function reportProgress(jobId, phase, activeMode) {
     .catch(() => {});
 }
 
-function clickVisibleStopButton(selectors) {
+function findVisibleStopButton(selectors) {
   const candidates = queryAll(selectors?.stopButton || []);
-  const btn = candidates.find(
-    (el) =>
-      isVisible(el) &&
-      !el.hasAttribute("disabled") &&
-      el.getAttribute("aria-disabled") !== "true"
-  );
+  return candidates.find((el) => isVisible(el) && !isDisabled(el)) || null;
+}
+
+function clickVisibleStopButton(selectors) {
+  const btn = findVisibleStopButton(selectors);
   if (btn && btn instanceof HTMLElement) {
     btn.click();
     return true;
@@ -124,6 +144,138 @@ function findVisiblePickerButton(selectors) {
   return candidates.find((el) => isVisible(el)) || null;
 }
 
+function collectVisibleMenuOptions(selectors) {
+  const containers = Array.from(
+    document.querySelectorAll("div.cdk-overlay-container, .mat-mdc-menu-panel, [role='menu'], [role='listbox'], [popover]")
+  ).filter((el) => el.isConnected);
+
+  const inContainers = [];
+  const seen = new Set();
+  for (const container of containers) {
+    for (const el of queryAll(selectors.modelOption, container)) {
+      if (!seen.has(el) && isVisible(el)) {
+        seen.add(el);
+        inContainers.push(el);
+      }
+    }
+    if (inContainers.length === 0) {
+      for (const el of container.querySelectorAll(
+        "button, [role='menuitem'], [role='menuitemradio'], [role='option'], [role='radio']"
+      )) {
+        if (!seen.has(el) && isVisible(el) && normalizeText(el.innerText || el.getAttribute("aria-label") || "")) {
+          seen.add(el);
+          inContainers.push(el);
+        }
+      }
+    }
+  }
+  if (inContainers.length > 0) return inContainers;
+
+  return queryAll(selectors.modelOption).filter((el) => isVisible(el));
+}
+
+function getOptionPrimaryText(el) {
+  const raw = String(el?.innerText || "");
+  const firstLine = raw
+    .split(/\r?\n/)
+    .map((line) => normalizeText(line))
+    .find(Boolean);
+  if (firstLine) return firstLine;
+  return normalizeText(el?.getAttribute?.("aria-label") || "");
+}
+
+function getOptionFullText(el) {
+  return normalizeText(el?.innerText || el?.getAttribute?.("aria-label") || "");
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchesKeywordStrict(text, kw) {
+  const t = normalizeText(text).toLowerCase();
+  const k = String(kw || "").trim().toLowerCase();
+  if (!t || !k) return false;
+  if (t === k) return true;
+  if (/^[a-z0-9]+$/i.test(k)) {
+    return new RegExp(`(?:^|[^a-z0-9])${escapeRegExp(k)}(?:$|[^a-z0-9])`, "i").test(t);
+  }
+  return t.includes(k);
+}
+
+function findBestMatchingOption(options, keywords, { allowFullTextFallback = true } = {}) {
+  const validKws = (keywords || []).map((k) => String(k || "").trim()).filter(Boolean);
+  if (validKws.length === 0) return null;
+
+  const candidates = options
+    .filter((el) => !isDisabled(el))
+    .map((el) => ({
+      el,
+      primary: getOptionPrimaryText(el),
+      full: getOptionFullText(el),
+    }));
+
+  // 1. 优先精确匹配选项标题（首行），避免说明文案中的“推理/Thinking”串味误命中“低/Low”
+  for (const kw of validKws) {
+    const kl = kw.toLowerCase();
+    const hit = candidates.find((c) => c.primary.toLowerCase() === kl);
+    if (hit) return hit.el;
+  }
+
+  // 2. 次优匹配选项标题中的词边界/包含关键词（按关键词优先级而非 DOM 顺序）
+  for (const kw of validKws) {
+    const hit = candidates.find((c) => matchesKeywordStrict(c.primary, kw));
+    if (hit) return hit.el;
+  }
+
+  // 3. 仅在允许时回退到完整文本（同样按关键词优先级 + 严格词边界）
+  if (allowFullTextFallback) {
+    for (const kw of validKws) {
+      const hit = candidates.find((c) => matchesKeywordStrict(c.full, kw));
+      if (hit) return hit.el;
+    }
+  }
+
+  return null;
+}
+
+function isSubmenuTrigger(el, text) {
+  if (el.getAttribute("aria-haspopup") === "menu" || el.classList.contains("mat-mdc-menu-trigger")) {
+    return true;
+  }
+  const primary = getOptionPrimaryText(el);
+  return /^(思考等级|思考程度|thinking\s*level)(?:\b|\s|$)/i.test(primary || text);
+}
+
+async function closeOverlayMenu() {
+  try {
+    const backdrops = Array.from(
+      document.querySelectorAll(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing")
+    );
+    for (const backdrop of backdrops) {
+      if (backdrop instanceof HTMLElement && isVisible(backdrop)) {
+        backdrop.click();
+        await plainSleep(150);
+      }
+    }
+
+    const activeTarget = document.activeElement instanceof HTMLElement ? document.activeElement : document.body;
+    activeTarget.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        code: "Escape",
+        keyCode: 27,
+        which: 27,
+        bubbles: true,
+        cancelable: true,
+      })
+    );
+    await plainSleep(150);
+  } catch {
+    // 关闭兜底不抛出二次异常
+  }
+}
+
 async function switchModelMode(targetMode, selectors, task) {
   assertNotAborted(task);
   const pickerBtn = findVisiblePickerButton(selectors);
@@ -136,7 +288,8 @@ async function switchModelMode(targetMode, selectors, task) {
   }
 
   const keywords = selectors.modelKeywords?.[targetMode];
-  if (!keywords || keywords.length === 0) {
+  const submenuKeywords = selectors.modelSubmenuKeywords?.[targetMode] || [];
+  if ((!keywords || keywords.length === 0) && submenuKeywords.length === 0) {
     throw new Error(`UNKNOWN_MODE_KEYWORDS: selectors.json 中未配置 mode="${targetMode}" 的匹配关键词`);
   }
 
@@ -150,52 +303,144 @@ async function switchModelMode(targetMode, selectors, task) {
     return currentLabel;
   }
 
+  // 仅通过安全遮罩/Escape 清理残留弹层，绝不反向误点 pickerBtn
+  await closeOverlayMenu();
+  const baselineOptions = new Set(collectVisibleMenuOptions(selectors));
+
   pickerBtn.click();
 
   let visibleOptions = [];
   for (let i = 0; i < 12; i++) {
     await cancellableSleep(200, task);
     assertNotAborted(task);
-    visibleOptions = queryAll(selectors.modelOption).filter((el) => isVisible(el));
-    if (visibleOptions.length > 0) break;
+    const newlyOpened = collectVisibleMenuOptions(selectors).filter((el) => !baselineOptions.has(el));
+    if (newlyOpened.length > 0) {
+      visibleOptions = newlyOpened;
+      break;
+    }
   }
 
   if (visibleOptions.length === 0) {
-    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await closeOverlayMenu();
     throw new Error(
       "SELECTOR_MISS_MODEL_OPTIONS: 已点击模型切换按钮，但未检测到可见菜单项，请检查 selectors.json 中的 modelOption"
     );
   }
 
-  const matched = visibleOptions.find((el) => {
-    const disabled = el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true";
-    if (disabled) return false;
-    const text = normalizeText(el.innerText || el.getAttribute("aria-label") || "");
-    return matchesKeywords(text, keywords);
+  const topDiscovered = visibleOptions
+    .map((el) => getOptionFullText(el))
+    .filter(Boolean);
+
+  const submenuTrigger = visibleOptions.find((el) => {
+    if (isDisabled(el)) return false;
+    return isSubmenuTrigger(el, getOptionFullText(el));
   });
 
-  if (!matched) {
-    const discovered = visibleOptions
-      .map((el) => normalizeText(el.innerText || el.getAttribute("aria-label") || ""))
+  const leafOptions = visibleOptions.filter((el) => !isSubmenuTrigger(el, getOptionFullText(el)));
+
+  // 1. 优先匹配非子菜单入口的叶子选项；若存在“思考等级”子菜单，顶层仅匹配标题避免描述文案截胡
+  let matched = findBestMatchingOption(leafOptions, keywords, {
+    allowFullTextFallback: !submenuTrigger,
+  });
+  let viaSubmenu = false;
+
+  // 2. 若无直接叶子项命中，但存在 "思考等级 / Thinking level" 子菜单入口，则展开子菜单继续匹配
+  let subDiscovered = [];
+  if (!matched && submenuTrigger instanceof HTMLElement) {
+    const beforeSet = new Set([...baselineOptions, ...visibleOptions]);
+    submenuTrigger.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+    submenuTrigger.click();
+
+    let subOptions = [];
+    for (let i = 0; i < 10; i++) {
+      await cancellableSleep(180, task);
+      assertNotAborted(task);
+      const nowVisible = collectVisibleMenuOptions(selectors);
+      const newlyAdded = nowVisible.filter((el) => !beforeSet.has(el));
+      if (newlyAdded.length > 0) {
+        subOptions = newlyAdded;
+        break;
+      }
+    }
+
+    subDiscovered = subOptions
+      .map((el) => getOptionFullText(el))
       .filter(Boolean);
-    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+
+    // 严格先只用 submenuKeywords 匹配子菜单档位（高/中/低），绝不把顶层 "Thinking/推理" 混入导致误命中 "低"
+    matched = findBestMatchingOption(subOptions, submenuKeywords, {
+      allowFullTextFallback: true,
+    });
+    if (!matched) {
+      matched = findBestMatchingOption(subOptions, keywords, {
+        allowFullTextFallback: false,
+      });
+    }
+    if (matched) {
+      viaSubmenu = true;
+    }
+  }
+
+  if (!matched) {
+    await closeOverlayMenu();
+    const subNote = subDiscovered.length > 0 ? `；子菜单可见项: [${subDiscovered.join(" | ")}]` : "";
     throw new Error(
-      `MODEL_OPTION_NOT_FOUND: 未找到匹配 mode="${targetMode}"（关键词: ${keywords.join("/")}）的可用选项。当前菜单可见项: [${discovered.join(" | ")}]`
+      `MODEL_OPTION_NOT_FOUND: 未找到匹配 mode="${targetMode}"（关键词: ${(keywords || []).join("/")}）的可用选项。当前菜单可见项: [${topDiscovered.join(" | ")}]${subNote}`
     );
   }
 
-  const chosenLabel = normalizeText(matched.innerText || matched.getAttribute("aria-label") || targetMode);
+  const chosenPrimary = getOptionPrimaryText(matched) || targetMode;
   matched.click();
-  await cancellableSleep(600, task);
+  await cancellableSleep(450, task);
   assertNotAborted(task);
+
+  // 若仍有显示中的 CDK backdrop 再清理一次，不反点 pickerBtn
+  if (document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing")) {
+    await closeOverlayMenu();
+  }
 
   const updatedBtn = findVisiblePickerButton(selectors);
   const afterLabel = updatedBtn ? normalizeText(updatedBtn.innerText || "") : "";
-  return afterLabel || chosenLabel;
+  if (viaSubmenu && afterLabel && !afterLabel.toLowerCase().includes(chosenPrimary.toLowerCase())) {
+    return `${afterLabel} (${chosenPrimary})`;
+  }
+  return afterLabel || chosenPrimary;
+}
+
+async function waitForAttachmentReady(selectors, beforeChips, task, timeoutMs = 6000) {
+  const chipSelectors = selectors.attachmentChip || [];
+  const start = Date.now();
+  let chipDetected = chipSelectors.length === 0;
+
+  while (Date.now() - start < timeoutMs) {
+    assertNotAborted(task);
+    if (!chipDetected && chipSelectors.length > 0) {
+      const nowChips = queryAll(chipSelectors).filter((el) => isVisible(el)).length;
+      if (nowChips > beforeChips) {
+        chipDetected = true;
+      }
+    }
+
+    const composerArea =
+      document.querySelector("input-area-v2, .input-area-container, .bottom-container") || document;
+    const uploadSpinner = queryFirst(
+      ["mat-progress-bar", "mat-spinner", "[role='progressbar']"],
+      composerArea
+    );
+    const uploading = Boolean(uploadSpinner && isVisible(uploadSpinner));
+
+    if (chipDetected && !uploading && Date.now() - start >= 800) {
+      return true;
+    }
+    await cancellableSleep(250, task);
+  }
+  return chipDetected;
 }
 
 async function attachBundleFile(textbox, selectors, bundleName, bundleText, task) {
   assertNotAborted(task);
+  const beforeChips = queryAll(selectors.attachmentChip || []).filter((el) => isVisible(el)).length;
+
   const file = new File([bundleText], bundleName || "context-bundle.md", {
     type: "text/markdown",
   });
@@ -206,7 +451,7 @@ async function attachBundleFile(textbox, selectors, bundleName, bundleText, task
   if (fileInput instanceof HTMLInputElement) {
     fileInput.files = dt.files;
     fileInput.dispatchEvent(new Event("change", { bubbles: true }));
-    await cancellableSleep(1500, task);
+    await waitForAttachmentReady(selectors, beforeChips, task, 6000);
     assertNotAborted(task);
     return;
   }
@@ -218,26 +463,45 @@ async function attachBundleFile(textbox, selectors, bundleName, bundleText, task
     clipboardData: dt,
   });
   textbox.dispatchEvent(pasteEvent);
-  await cancellableSleep(1800, task);
+  await waitForAttachmentReady(selectors, beforeChips, task, 6000);
   assertNotAborted(task);
 }
 
 function fillPrompt(textbox, prompt) {
+  textbox.click();
   textbox.focus();
+
+  try {
+    const sel = window.getSelection();
+    if (sel) {
+      const range = document.createRange();
+      range.selectNodeContents(textbox);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+  } catch {
+    // 忽略选区异常
+  }
+
   const ok = document.execCommand("insertText", false, prompt);
-  if (!ok || !textbox.textContent?.trim()) {
-    textbox.textContent = prompt;
-    textbox.dispatchEvent(new InputEvent("input", { bubbles: true, data: prompt }));
+  if (!ok || !normalizeText(textbox.innerText || textbox.textContent || "")) {
+    // 保留 Quill 的 <p> 段落结构，确保 Angular 表单状态与发送按钮正常激活
+    textbox.innerHTML = "";
+    const p = document.createElement("p");
+    p.textContent = prompt;
+    textbox.appendChild(p);
+    textbox.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: prompt }));
+    textbox.dispatchEvent(new Event("change", { bubbles: true }));
   }
 }
 
-async function clickSendOrEnter(textbox, selectors, task) {
-  await cancellableSleep(350, task);
-  assertNotAborted(task);
-  const sendBtn = queryFirst(selectors.sendButton);
-  if (sendBtn && !sendBtn.hasAttribute("disabled") && sendBtn.getAttribute("aria-disabled") !== "true") {
+function triggerSend(textbox, selectors) {
+  const sendCandidates = queryAll(selectors.sendButton);
+  const sendBtn = sendCandidates.find((el) => isVisible(el) && !isDisabled(el));
+  if (sendBtn && sendBtn instanceof HTMLElement) {
     sendBtn.click();
-    return;
+    return true;
   }
   textbox.focus();
   textbox.dispatchEvent(
@@ -245,10 +509,104 @@ async function clickSendOrEnter(textbox, selectors, task) {
       key: "Enter",
       code: "Enter",
       keyCode: 13,
+      which: 13,
       bubbles: true,
       cancelable: true,
     })
   );
+  return false;
+}
+
+async function clickSendAndVerify(textbox, selectors, beforeResponseCount, task) {
+  assertNotAborted(task);
+  // 发送前校验页面没有残留的正在生成态，防止误把旧生成当作本次结果
+  if (findVisibleStopButton(selectors)) {
+    throw new Error("PAGE_STILL_GENERATING: 检测到网页端仍有未结束的生成任务，已阻止发送以防串台");
+  }
+
+  const beforeUserCount = queryFirstGroup(selectors.userQuery || []).length;
+  await cancellableSleep(350, task);
+  assertNotAborted(task);
+  triggerSend(textbox, selectors);
+
+  const verifyStart = Date.now();
+  let retried = false;
+  while (Date.now() - verifyStart < 5000) {
+    assertNotAborted(task);
+    const nowUserCount = queryFirstGroup(selectors.userQuery || []).length;
+    const nowRespCount = queryFirstGroup(selectors.responseContainer).length;
+    const boxCleared = normalizeText(textbox.innerText || textbox.textContent || "") === "";
+    const stopVisible = Boolean(findVisibleStopButton(selectors));
+
+    if (nowUserCount > beforeUserCount || nowRespCount > beforeResponseCount || boxCleared || stopVisible) {
+      return;
+    }
+
+    if (!retried && Date.now() - verifyStart >= 2200) {
+      retried = true;
+      triggerSend(textbox, selectors);
+    }
+    await cancellableSleep(250, task);
+  }
+
+  const sendCandidates = queryAll(selectors.sendButton);
+  const visibleSend = sendCandidates.find((el) => isVisible(el));
+  const boxLen = normalizeText(textbox.innerText || textbox.textContent || "").length;
+  const hasBackdrop = Boolean(document.querySelector(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing"));
+  throw new Error(
+    `SEND_FAILED: 未检测到消息成功发出（boxLen=${boxLen}, sendBtn=${visibleSend ? (isDisabled(visibleSend) ? "disabled" : "enabled") : "missing"}, backdrop=${hasBackdrop ? 1 : 0}）`
+  );
+}
+
+function getResponseBodyText(responseEl) {
+  if (!responseEl) return "";
+  if (responseEl.matches("message-content") && !responseEl.closest("model-thoughts")) {
+    return (responseEl.innerText || responseEl.textContent || "").trim();
+  }
+  // 严格排除 <model-thoughts> 内折叠的思考块 <message-content>，只读取真实回答正文
+  const nonThoughtContents = Array.from(responseEl.querySelectorAll("message-content")).filter(
+    (el) => !el.closest("model-thoughts")
+  );
+  if (nonThoughtContents.length > 0) {
+    const joined = nonThoughtContents
+      .map((el) => (el.innerText || el.textContent || "").trim())
+      .filter(Boolean)
+      .join("\n\n")
+      .trim();
+    if (joined) return joined;
+  }
+  const clone = responseEl.cloneNode(true);
+  if (clone instanceof HTMLElement) {
+    clone.querySelectorAll("model-thoughts, message-actions, button").forEach((n) => n.remove());
+    return (clone.innerText || clone.textContent || "").trim();
+  }
+  return (responseEl.innerText || responseEl.textContent || "").trim();
+}
+
+function isThinkingActive(latestResponseEl, selectors) {
+  const scope = latestResponseEl
+    ? latestResponseEl.closest("model-response") || latestResponseEl
+    : null;
+
+  for (const sel of selectors.thinkingIndicator || []) {
+    try {
+      // 避免无作用域全局匹配 [aria-busy='true'] / mat-progress-bar 造成永久卡死
+      const isGlobalSafe =
+        sel.includes("model-thoughts") ||
+        sel.includes("model-response") ||
+        sel.includes("bard-avatar") ||
+        sel.includes("thinking-indicator");
+
+      const root = scope || (isGlobalSafe ? document : null);
+      if (!root) continue;
+
+      const el = root.querySelector(sel);
+      if (el && isVisible(el)) return true;
+    } catch {
+      // 忽略无效选择器
+    }
+  }
+  return false;
 }
 
 async function waitForGenerationComplete(jobId, beforeCount, selectors, timeoutMs, activeMode, task) {
@@ -261,18 +619,16 @@ async function waitForGenerationComplete(jobId, beforeCount, selectors, timeoutM
   while (Date.now() - start < timeoutMs) {
     assertNotAborted(task);
 
-    const stopBtn = queryFirst(selectors.stopButton);
-    const stopVisible = Boolean(stopBtn && isVisible(stopBtn));
-    const thinkingEl = queryFirst(selectors.thinkingIndicator);
-    const thinkingVisible = Boolean(thinkingEl && isVisible(thinkingEl));
-    const responses = queryAll(selectors.responseContainer);
+    const stopVisible = Boolean(findVisibleStopButton(selectors));
+    const responses = queryFirstGroup(selectors.responseContainer);
+    const latest = responses.length > beforeCount ? responses[responses.length - 1] : null;
+    const thinkingVisible = isThinkingActive(latest, selectors);
 
-    if (stopVisible || thinkingVisible || responses.length > beforeCount) {
+    if (stopVisible || thinkingVisible || Boolean(latest)) {
       started = true;
     }
 
-    const latest = responses.length > beforeCount ? responses[responses.length - 1] : null;
-    const currentText = latest ? (latest.innerText || "").trim() : "";
+    const currentText = getResponseBodyText(latest);
 
     if (currentText !== lastText) {
       lastText = currentText;
@@ -281,11 +637,12 @@ async function waitForGenerationComplete(jobId, beforeCount, selectors, timeoutM
 
     if (Date.now() - lastHeartbeatAt >= 15000) {
       lastHeartbeatAt = Date.now();
-      const phase = !started
+      const basePhase = !started
         ? "waiting_start"
         : thinkingVisible || (stopVisible && currentText.length === 0)
           ? "thinking"
           : "generating";
+      const phase = `${basePhase} [resp=${responses.length}/${beforeCount}, len=${currentText.length}, stop=${stopVisible ? 1 : 0}]`;
       reportProgress(jobId, phase, activeMode);
     }
 
@@ -310,16 +667,35 @@ async function waitForGenerationComplete(jobId, beforeCount, selectors, timeoutM
   );
 }
 
-async function extractMarkdown(latestResponseEl, selectors) {
+function isExcludedCopyButton(el) {
+  return Boolean(
+    el.closest("user-query, .user-query-container, code-block, pre, .code-block, model-thoughts")
+  );
+}
+
+function findScopedCopyButton(scope, selectors) {
+  const candidates = queryAll(selectors.copyButton, scope);
+  const valid = candidates.filter(
+    (el) => isVisible(el) && !isDisabled(el) && !isExcludedCopyButton(el)
+  );
+  // 若响应容器内存在多个合法按钮，优先取末尾（响应底部操作栏）
+  return valid.length > 0 ? valid[valid.length - 1] : null;
+}
+
+async function extractMarkdown(latestResponseEl, selectors, task) {
   document.querySelectorAll("[data-gb-copy-target='1']").forEach((el) => {
     el.removeAttribute("data-gb-copy-target");
   });
 
-  const scope = latestResponseEl.closest("model-response") || latestResponseEl.parentElement || document;
-  let copyBtn = queryFirst(selectors.copyButton, scope);
-  if (!copyBtn) {
-    const allCopyBtns = queryAll(selectors.copyButton, document);
-    copyBtn = allCopyBtns[allCopyBtns.length - 1] || null;
+  const scope = latestResponseEl.closest("model-response") || latestResponseEl;
+
+  // 严格限定在当前 model-response 内等待底部复制按钮渲染，绝不越界回退到 document（避免误点用户消息复制按钮）
+  let copyBtn = null;
+  for (let i = 0; i < 8; i++) {
+    assertNotAborted(task);
+    copyBtn = findScopedCopyButton(scope, selectors);
+    if (copyBtn) break;
+    await cancellableSleep(250, task);
   }
 
   if (copyBtn) {
@@ -330,23 +706,48 @@ async function extractMarkdown(latestResponseEl, selectors) {
     }
   }
 
-  const contentEl = latestResponseEl.matches("message-content")
-    ? latestResponseEl
-    : latestResponseEl.querySelector("message-content") || latestResponseEl;
-  return (contentEl.innerText || "").trim();
+  return getResponseBodyText(latestResponseEl);
+}
+
+async function waitForHistoryHydrated(selectors, task, maxWaitMs = 4000) {
+  const start = Date.now();
+  let lastCount = queryFirstGroup(selectors.responseContainer).length;
+  let stableSince = Date.now();
+  while (Date.now() - start < maxWaitMs) {
+    assertNotAborted(task);
+    await cancellableSleep(300, task);
+    const nowCount = queryFirstGroup(selectors.responseContainer).length;
+    if (nowCount !== lastCount) {
+      lastCount = nowCount;
+      stableSince = Date.now();
+    } else if (nowCount > 0 && Date.now() - stableSince >= 800) {
+      return nowCount;
+    }
+  }
+  return queryFirstGroup(selectors.responseContainer).length;
 }
 
 async function executeTaskAsync(msg, task) {
   const { jobId, selectors } = msg;
   try {
     reportProgress(jobId, "waiting_textbox");
-    const textbox = await waitForTextbox(selectors, task);
+    let textbox = await waitForTextbox(selectors, task);
 
     reportProgress(jobId, "switching_mode");
     const activeMode = await switchModelMode(msg.mode || "current", selectors, task);
     reportProgress(jobId, "mode_ready", activeMode);
 
-    const beforeCount = queryAll(selectors.responseContainer).length;
+    // 切模式后 Angular 可能重建输入框 DOM，重新获取活节点防 SEND_FAILED
+    if (!textbox.isConnected || !isVisible(textbox)) {
+      textbox = await waitForTextbox(selectors, task, 8000);
+    } else {
+      textbox = (await waitForTextbox(selectors, task, 5000)) || textbox;
+    }
+
+    // 续聊场景等待 SPA 历史轮次水合稳定后再采样 beforeCount
+    const beforeCount = msg.isFollowUp
+      ? await waitForHistoryHydrated(selectors, task)
+      : queryFirstGroup(selectors.responseContainer).length;
 
     if (msg.bundleText) {
       reportProgress(jobId, "uploading_bundle", activeMode);
@@ -355,8 +756,9 @@ async function executeTaskAsync(msg, task) {
 
     reportProgress(jobId, "sending_prompt", activeMode);
     assertNotAborted(task);
+    textbox = await waitForTextbox(selectors, task, 5000);
     fillPrompt(textbox, msg.prompt);
-    await clickSendOrEnter(textbox, selectors, task);
+    await clickSendAndVerify(textbox, selectors, beforeCount, task);
 
     reportProgress(jobId, "thinking", activeMode);
     const latestEl = await waitForGenerationComplete(
@@ -369,7 +771,7 @@ async function executeTaskAsync(msg, task) {
     );
 
     reportProgress(jobId, "extracting_markdown", activeMode);
-    const markdown = await extractMarkdown(latestEl, selectors);
+    const markdown = await extractMarkdown(latestEl, selectors, task);
     assertNotAborted(task);
 
     await chrome.runtime.sendMessage({
@@ -393,20 +795,19 @@ async function executeTaskAsync(msg, task) {
     if (currentTask === task) {
       currentTask = null;
     }
+    task.resolveDone();
   }
 }
 
 async function handleCancelMessage(msg) {
   const stopClicked = clickVisibleStopButton(msg.selectors);
-  const matched = Boolean(currentTask && (!msg.jobId || currentTask.jobId === msg.jobId));
+  const taskToCancel = currentTask;
+  const matched = Boolean(taskToCancel && (!msg.jobId || taskToCancel.jobId === msg.jobId));
 
-  if (matched) {
-    abortTask(currentTask);
-    // 短暂等待 executeTaskAsync 的 finally 清理 currentTask，防止下一个任务报 PAGE_BUSY
-    for (let i = 0; i < 8; i++) {
-      await plainSleep(60);
-      if (!currentTask) break;
-    }
+  if (matched && taskToCancel) {
+    abortTask(taskToCancel);
+    // 用事件 Promise 等待 executeTaskAsync 的 finally 清理，不受后台标签页 setTimeout 降频影响
+    await Promise.race([taskToCancel.donePromise, plainSleep(1500)]);
   } else if (stopClicked) {
     await plainSleep(200);
   }
@@ -429,10 +830,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       sendResponse({ accepted: false, error: `PAGE_BUSY: 当前页面已有任务 ${currentTask.jobId} 正在执行` });
       return false;
     }
+    let resolveDone = () => {};
+    const donePromise = new Promise((resolve) => {
+      resolveDone = resolve;
+    });
     const task = {
       jobId: msg.jobId,
       aborted: false,
       abortWaiters: [],
+      donePromise,
+      resolveDone,
     };
     currentTask = task;
     sendResponse({ accepted: true });

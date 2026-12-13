@@ -1,11 +1,15 @@
 {
   "name": "gemini-bridge-mcp",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "scripts": {
     "build": "tsc",
     "start:hub": "node dist/hub.js",
-    "start:mcp": "node dist/mcp-stdio.js"
+    "start:mcp": "node dist/mcp-stdio.js",
+    "hub:start": "node scripts/hub.mjs start",
+    "hub:restart": "node scripts/hub.mjs restart",
+    "hub:stop": "node scripts/hub.mjs stop",
+    "hub:status": "node scripts/hub.mjs status"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
