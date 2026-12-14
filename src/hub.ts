@@ -44,6 +44,9 @@ interface JobRecord {
   requestedMode: ModelMode;
   activeMode?: string;
   phase?: string;
+  phaseTimings: Record<string, number>;
+  currentPhaseBase?: string;
+  currentPhaseStartedAt?: number;
   prompt: string;
   promptChars: number;
   bundleName?: string;
@@ -135,10 +138,64 @@ function releaseJobPayloadMemory(job: JobRecord): void {
   job.prompt = "";
 }
 
+function extractBasePhase(phase: string): string {
+  const idx = phase.indexOf("[");
+  return (idx >= 0 ? phase.slice(0, idx) : phase).trim() || "unknown";
+}
+
+function transitionJobPhase(job: JobRecord, nextPhase: string, now = Date.now()): void {
+  const nextBase = extractBasePhase(nextPhase);
+  if (job.currentPhaseBase && job.currentPhaseStartedAt !== undefined) {
+    if (job.currentPhaseBase !== nextBase) {
+      const delta = Math.max(0, now - job.currentPhaseStartedAt);
+      job.phaseTimings[job.currentPhaseBase] = (job.phaseTimings[job.currentPhaseBase] || 0) + delta;
+      job.currentPhaseBase = nextBase;
+      job.currentPhaseStartedAt = now;
+    }
+  } else {
+    job.currentPhaseBase = nextBase;
+    job.currentPhaseStartedAt = now;
+  }
+  job.phase = nextPhase;
+}
+
+// 仅统计运行期各阶段耗时（对齐 elapsedSeconds），调用后清空指针确保严格幂等
+function finalizePhaseTimings(job: JobRecord, endTs: number): Record<string, number> {
+  if (
+    job.currentPhaseBase &&
+    job.currentPhaseStartedAt !== undefined &&
+    job.currentPhaseBase !== "completed" &&
+    job.currentPhaseBase !== "failed" &&
+    job.currentPhaseBase !== "cancelled"
+  ) {
+    const delta = Math.max(0, endTs - job.currentPhaseStartedAt);
+    job.phaseTimings[job.currentPhaseBase] = (job.phaseTimings[job.currentPhaseBase] || 0) + delta;
+  }
+  job.currentPhaseBase = undefined;
+  job.currentPhaseStartedAt = undefined;
+  return { ...job.phaseTimings };
+}
+
+function isNearCompletionPhase(phase: string | undefined): boolean {
+  if (!phase) return false;
+  if (
+    phase.startsWith("settling") ||
+    phase.startsWith("extracting_markdown") ||
+    phase.startsWith("materializing")
+  ) {
+    return true;
+  }
+  if (phase.startsWith("generating") && /\bstop=0\b/.test(phase)) {
+    return true;
+  }
+  return false;
+}
+
 function recordJobMetricsOnce(job: JobRecord): void {
   if (job.metricsLogged) return;
   job.metricsLogged = true;
   const endTs = job.finishedAt || Date.now();
+  const phaseTimingsMs = finalizePhaseTimings(job, endTs);
   const elapsedSeconds = job.startedAt ? Math.max(0, Math.round((endTs - job.startedAt) / 1000)) : 0;
   const totalSeconds = Math.max(0, Math.round((endTs - job.createdAt) / 1000));
   appendMetricsRecord({
@@ -151,6 +208,7 @@ function recordJobMetricsOnce(job: JobRecord): void {
     phase: job.phase || null,
     elapsedSeconds,
     totalSeconds,
+    phaseTimingsMs,
     promptChars: job.promptChars,
     bundleBytes: job.bundleBytes,
     rawResponseChars: job.rawResponseChars,
@@ -166,17 +224,38 @@ function waitForJob(job: JobRecord, waitSeconds: number): Promise<void> {
   if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
     return Promise.resolve();
   }
+  const baseWaitSec = Math.max(1, waitSeconds);
   return new Promise((resolve) => {
-    const onDone = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      const idx = job.waiters.indexOf(onDone);
+    let settled = false;
+    let graceTimer: NodeJS.Timeout | null = null;
+    const cleanupAndResolve = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(primaryTimer);
+      if (graceTimer) clearTimeout(graceTimer);
+      const idx = job.waiters.indexOf(cleanupAndResolve);
       if (idx >= 0) job.waiters.splice(idx, 1);
       resolve();
-    }, Math.max(1, waitSeconds) * 1000);
-    job.waiters.push(onDone);
+    };
+    const primaryTimer = setTimeout(() => {
+      if (settled) return;
+      // 仅对 >=30s 的常规长等待启用收尾宽限（避免 5s 短轮询被拖长）；<=165s 统一封顶 165s 远离 180s MCP 超时
+      if (baseWaitSec >= 30 && job.status === "running" && isNearCompletionPhase(job.phase)) {
+        const freshCfg = loadConfig();
+        const configuredGrace = Math.max(0, Math.min(freshCfg.finishingGraceSeconds ?? 15, 25));
+        const maxAllowedGrace =
+          baseWaitSec <= 165
+            ? Math.max(0, 165 - baseWaitSec)
+            : Math.max(0, MAX_WAIT_SECONDS - baseWaitSec);
+        const graceSec = Math.min(configuredGrace, maxAllowedGrace);
+        if (graceSec > 0) {
+          graceTimer = setTimeout(cleanupAndResolve, graceSec * 1000);
+          return;
+        }
+      }
+      cleanupAndResolve();
+    }, baseWaitSec * 1000);
+    job.waiters.push(cleanupAndResolve);
   });
 }
 
@@ -187,6 +266,10 @@ function serializeJob(job: JobRecord) {
     job.status === "running" && job.lastProgressAt
       ? Math.max(0, Math.floor((now - job.lastProgressAt) / 1000))
       : 0;
+  const phaseElapsedSeconds =
+    job.status === "running" && job.currentPhaseStartedAt
+      ? Math.max(0, Math.floor((now - job.currentPhaseStartedAt) / 1000))
+      : 0;
   return {
     jobId: job.id,
     status: job.status,
@@ -194,6 +277,7 @@ function serializeJob(job: JobRecord) {
     activeMode: job.activeMode,
     phase: job.phase,
     elapsedSeconds: job.startedAt ? Math.floor((endTs - job.startedAt) / 1000) : 0,
+    phaseElapsedSeconds,
     progressStaleSeconds,
     bundleSummary: job.bundleSummary,
     savedSummary: job.savedSummary,
@@ -380,7 +464,7 @@ async function processQueue(): Promise<void> {
       job.status = "running";
       job.startedAt = Date.now();
       job.lastProgressAt = job.startedAt;
-      job.phase = "dispatching";
+      transitionJobPhase(job, "dispatching", job.startedAt);
       job.updatedAt = job.startedAt;
 
       const freshCfg = loadConfig();
@@ -401,6 +485,7 @@ async function processQueue(): Promise<void> {
         if (job.status === "running") {
           job.rawResponseChars = res.markdown.length;
           if (job.outputTarget) {
+            transitionJobPhase(job, "materializing");
             const mat = materializeOutput(res.markdown, job.outputTarget);
             job.markdown = mat.compactMarkdown;
             job.savedSummary = mat.savedSummary;
@@ -411,18 +496,20 @@ async function processQueue(): Promise<void> {
           }
           job.conversationUrl = res.conversationUrl || job.conversationUrl;
           job.activeMode = res.activeMode || job.activeMode;
+          const doneTs = Date.now();
           job.phase = "completed";
           job.status = "completed";
-          job.finishedAt = Date.now();
+          job.finishedAt = doneTs;
           recordJobMetricsOnce(job);
         }
       } catch (err) {
         lastWebFinishAt = Date.now();
         if (job.status === "running") {
+          const failTs = Date.now();
           job.phase = "failed";
           job.status = "failed";
           job.error = err instanceof Error ? err.message : String(err);
-          job.finishedAt = Date.now();
+          job.finishedAt = failTs;
           recordJobMetricsOnce(job);
         }
       } finally {
@@ -493,6 +580,7 @@ const server = http.createServer(async (req, res) => {
       queueLength: queue.length,
       defaultTaskTimeoutSeconds: Math.round(freshCfg.taskTimeoutMs / 1000),
       streamStallTimeoutSeconds: Math.round(freshCfg.streamStallTimeoutMs / 1000),
+      finishingGraceSeconds: Math.max(0, Math.min(freshCfg.finishingGraceSeconds ?? 15, 25)),
       idleShutdownSeconds: Math.round((freshCfg.idleShutdownMs || 0) / 1000),
     });
     return;
@@ -559,6 +647,7 @@ const server = http.createServer(async (req, res) => {
         status: "queued",
         requestedMode: body.mode || "current",
         phase: "queued",
+        phaseTimings: {},
         prompt: body.prompt,
         promptChars: body.prompt.length,
         bundleName: body.bundleName,
@@ -700,10 +789,11 @@ wss.on("connection", (ws, req) => {
       if (msg.type === "TASK_PROGRESS" && msg.jobId) {
         const job = jobs.get(msg.jobId);
         if (job && job.status === "running") {
-          if (msg.phase) job.phase = msg.phase;
+          const now = Date.now();
+          if (msg.phase) transitionJobPhase(job, msg.phase, now);
           if (msg.activeMode) job.activeMode = msg.activeMode;
-          job.lastProgressAt = Date.now();
-          job.updatedAt = job.lastProgressAt;
+          job.lastProgressAt = now;
+          job.updatedAt = now;
         }
         return;
       }

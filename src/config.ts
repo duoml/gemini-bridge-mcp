@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export const BRIDGE_VERSION = "0.6.1";
+export const BRIDGE_VERSION = "0.6.2";
 export const BRIDGE_DIR = path.join(os.homedir(), ".gemini-bridge");
 export const CONFIG_PATH = path.join(BRIDGE_DIR, "config.json");
 export const AUTH_PATH = path.join(BRIDGE_DIR, "auth.json");
@@ -20,6 +20,7 @@ export interface BridgeConfig {
   taskTimeoutMs: number;
   streamStallTimeoutMs: number;
   idleShutdownMs: number;
+  finishingGraceSeconds: number;
 }
 
 export interface SelectorsConfig {
@@ -45,6 +46,7 @@ const DEFAULT_CONFIG: BridgeConfig = {
   taskTimeoutMs: 900_000, // 默认允许单次深度思考最长等待 15 分钟
   streamStallTimeoutMs: 120_000, // 正文开始流式输出后连续停滞超过 120 秒自动中止并报错
   idleShutdownMs: 0, // 0 表示不自动空闲退出；可设为正毫秒数（如 1800000）启用空闲自退
+  finishingGraceSeconds: 15, // wait_seconds 到点但处于收尾阶段（如 extracting_markdown）时的额外宽限秒数
 };
 
 export const DEFAULT_SELECTORS: SelectorsConfig = {
@@ -195,6 +197,22 @@ export function getOrCreateToken(): string {
   return token;
 }
 
+function mergeUnique(userList: string[] | undefined, defaultList: string[]): string[] {
+  if (!Array.isArray(userList) || userList.length === 0) {
+    return [...defaultList];
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of [...userList, ...defaultList]) {
+    if (typeof item !== "string" || !item.trim()) continue;
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
 export function loadSelectors(): SelectorsConfig {
   ensureBridgeDir();
   if (!fs.existsSync(SELECTORS_PATH)) {
@@ -210,13 +228,32 @@ export function loadSelectors(): SelectorsConfig {
     return {
       ...DEFAULT_SELECTORS,
       ...raw,
+      textbox: mergeUnique(raw.textbox, DEFAULT_SELECTORS.textbox),
+      sendButton: mergeUnique(raw.sendButton, DEFAULT_SELECTORS.sendButton),
+      stopButton: mergeUnique(raw.stopButton, DEFAULT_SELECTORS.stopButton),
+      userQuery: mergeUnique(raw.userQuery, DEFAULT_SELECTORS.userQuery),
+      responseContainer: mergeUnique(raw.responseContainer, DEFAULT_SELECTORS.responseContainer),
+      copyButton: mergeUnique(raw.copyButton, DEFAULT_SELECTORS.copyButton),
+      fileInput: mergeUnique(raw.fileInput, DEFAULT_SELECTORS.fileInput),
+      attachmentChip: mergeUnique(raw.attachmentChip, DEFAULT_SELECTORS.attachmentChip),
+      modelPickerButton: mergeUnique(raw.modelPickerButton, DEFAULT_SELECTORS.modelPickerButton),
+      modelOption: mergeUnique(raw.modelOption, DEFAULT_SELECTORS.modelOption),
+      thinkingIndicator: mergeUnique(raw.thinkingIndicator, DEFAULT_SELECTORS.thinkingIndicator),
       modelKeywords: {
-        ...DEFAULT_SELECTORS.modelKeywords,
-        ...(raw.modelKeywords || {}),
+        thinking: mergeUnique(raw.modelKeywords?.thinking, DEFAULT_SELECTORS.modelKeywords.thinking),
+        pro: mergeUnique(raw.modelKeywords?.pro, DEFAULT_SELECTORS.modelKeywords.pro),
+        fast: mergeUnique(raw.modelKeywords?.fast, DEFAULT_SELECTORS.modelKeywords.fast),
       },
       modelSubmenuKeywords: {
-        ...DEFAULT_SELECTORS.modelSubmenuKeywords,
-        ...(raw.modelSubmenuKeywords || {}),
+        thinking: mergeUnique(
+          raw.modelSubmenuKeywords?.thinking,
+          DEFAULT_SELECTORS.modelSubmenuKeywords.thinking
+        ),
+        pro: mergeUnique(raw.modelSubmenuKeywords?.pro, DEFAULT_SELECTORS.modelSubmenuKeywords.pro),
+        fast: mergeUnique(
+          raw.modelSubmenuKeywords?.fast,
+          DEFAULT_SELECTORS.modelSubmenuKeywords.fast
+        ),
       },
     };
   } catch {

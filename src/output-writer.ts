@@ -126,6 +126,44 @@ function writeTargetFile(resolvedPath: string, relPath: string, rawContent: stri
   };
 }
 
+function getNormalizedPathSegments(p: string): string[] {
+  return path
+    .resolve(p)
+    .replace(/\\/g, "/")
+    .split("/")
+    .filter((seg) => seg.length > 0 && !/^[a-zA-Z]:$/.test(seg));
+}
+
+export function stripDuplicatedDirPrefix(
+  rootDir: string,
+  cleanRel: string
+): { rel: string; strippedPrefix?: string } {
+  const rootSegs = getNormalizedPathSegments(rootDir);
+  const relSegs = cleanRel.split("/").filter((s) => s.length > 0);
+  const caseInsensitive = process.platform === "win32";
+  const eq = (a: string, b: string) => (caseInsensitive ? a.toLowerCase() === b.toLowerCase() : a === b);
+
+  // 仅自动剥离 >=2 级的尾部重复前缀（如 rootDir 结尾是 src/game 且 cleanRel 开头是 src/game/foo.cpp），
+  // 避免误伤合法的 1 级同名子目录（如 foo/foo.cpp）。
+  const maxOverlap = Math.min(rootSegs.length, relSegs.length - 1, 4);
+  for (let len = maxOverlap; len >= 2; len--) {
+    let matched = true;
+    for (let idx = 0; idx < len; idx++) {
+      if (!eq(rootSegs[rootSegs.length - len + idx], relSegs[idx])) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) {
+      return {
+        rel: relSegs.slice(len).join("/"),
+        strippedPrefix: relSegs.slice(0, len).join("/"),
+      };
+    }
+  }
+  return { rel: cleanRel };
+}
+
 export function buildDirectOutputInstruction(target: OutputTarget): string {
   if (target.kind === "file") {
     const ext = path.extname(target.filePath).replace(/^\./, "");
@@ -140,6 +178,9 @@ export function buildDirectOutputInstruction(target: OutputTarget): string {
     ].join("\n");
   }
 
+  const tailSegs = getNormalizedPathSegments(target.dirPath).slice(-2);
+  const tailHint = tailSegs.length > 0 ? tailSegs.join("/") : path.basename(path.resolve(target.dirPath));
+
   return [
     "",
     "[Direct-to-Disk Multi-File Output Protocol]",
@@ -148,7 +189,7 @@ export function buildDirectOutputInstruction(target: OutputTarget): string {
     "```<lang>",
     "<complete file content>",
     "```",
-    "- Every path MUST be relative to the target root directory (no leading slash, no `..`).",
+    `- Every path MUST be relative to the target root directory (no leading slash, no \`..\`). Target root ends with \`${tailHint}\` — do NOT repeat this directory prefix inside \`=== FILE: ... ===\`.`,
     "- Output complete, ready-to-compile file contents—never use `// ... existing code ...` placeholders.",
     "- Keep any brief summary, build notes, or edge-case caveats concise and OUTSIDE the file blocks.",
   ].join("\n");
@@ -225,6 +266,8 @@ export function materializeOutput(markdown: string, target: OutputTarget): Mater
   // Multi-file mode (target.kind === "dir")
   const rootDir = path.resolve(target.dirPath);
   const excludedRanges: Array<[number, number]> = [];
+  const infoNotes: string[] = [];
+  let partialTruncated = false;
   let i = 0;
 
   while (i < lines.length) {
@@ -267,16 +310,31 @@ export function materializeOutput(markdown: string, target: OutputTarget): Mater
     }
 
     if (!closed) {
+      partialTruncated = true;
       skippedNotes.push(`${rawRelPath}: 代码块未闭合（输出可能被截断），为防损坏文件已跳过写入`);
       break;
     }
 
     // 路径安全校验：必须严格落在 rootDir 内部且不能是敏感路径
-    const cleanRel = rawRelPath.replace(/\\/g, "/");
-    if (!cleanRel || path.isAbsolute(cleanRel) || /^[a-zA-Z]:/.test(cleanRel)) {
-      skippedNotes.push(`${rawRelPath}: 非法绝对路径，已阻止写入`);
+    const normalizedRel = rawRelPath.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+    const rawSegs = normalizedRel.split("/").filter((s) => s.length > 0);
+    if (
+      !normalizedRel ||
+      path.isAbsolute(normalizedRel) ||
+      /^[a-zA-Z]:/.test(normalizedRel) ||
+      rawSegs.includes("..")
+    ) {
+      skippedNotes.push(`${rawRelPath}: 非法绝对路径或包含越界段 ".."` + "，已阻止写入");
       i = k + 1;
       continue;
+    }
+
+    const dedup = stripDuplicatedDirPrefix(rootDir, normalizedRel);
+    const cleanRel = dedup.rel;
+    if (dedup.strippedPrefix) {
+      infoNotes.push(
+        `${rawRelPath}: 自动剥离与 save_dir 重复的前缀 "${dedup.strippedPrefix}/" -> "${cleanRel}"`
+      );
     }
 
     const resolvedTarget = path.resolve(rootDir, cleanRel);
@@ -315,13 +373,24 @@ export function materializeOutput(markdown: string, target: OutputTarget): Mater
 
   const totalSavedBytes = savedFiles.reduce((acc, f) => acc + f.bytes, 0);
   const prose = collectProseOutsideRanges(lines, excludedRanges);
-  const savedSummary = `[saved: ${savedFiles.length} files (${(totalSavedBytes / 1024).toFixed(1)}KB) -> ${rootDir}${skippedNotes.length > 0 ? `, skipped: ${skippedNotes.length}` : ""}]`;
+  const summaryFlags: string[] = [];
+  if (skippedNotes.length > 0) summaryFlags.push(`skipped: ${skippedNotes.length}`);
+  if (infoNotes.length > 0) summaryFlags.push(`deduped: ${infoNotes.length}`);
+  if (partialTruncated) summaryFlags.push("partial_truncated");
+  const savedSummary = `[saved: ${savedFiles.length} files (${(totalSavedBytes / 1024).toFixed(1)}KB) -> ${rootDir}${summaryFlags.length > 0 ? `, ${summaryFlags.join(", ")}` : ""}]`;
 
   const bodyParts = [
+    ...(partialTruncated
+      ? [
+          `PARTIAL_WRITE_TRUNCATED: 检测到未闭合代码块（网页端输出可能被截断），仅写入前 ${savedFiles.length} 个完整文件，请补全剩余文件。`,
+          "",
+        ]
+      : []),
     `已由 MCP 直接写入 ${savedFiles.length} 个文件至 \`${rootDir}\`（共 ${(totalSavedBytes / 1024).toFixed(1)}KB，未占用主会话输出 Token）：`,
     ...savedFiles.map(
       (f) => `- \`${f.relPath}\`（${f.lines} 行，${(f.bytes / 1024).toFixed(1)}KB，${f.action}）`
     ),
+    ...(infoNotes.length > 0 ? ["", `路径规范化：${infoNotes.join("；")}`] : []),
     ...(skippedNotes.length > 0 ? ["", `跳过/警告：${skippedNotes.join("；")}`] : []),
     ...(prose ? ["", "### Gemini 补充说明", prose] : []),
   ];

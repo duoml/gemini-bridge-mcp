@@ -1,3 +1,4 @@
+const DOC_INSTANCE_ID = `doc_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 let currentTask = null;
 
 function plainSleep(ms) {
@@ -143,7 +144,12 @@ function reportProgress(jobId, phase, activeMode) {
     .catch(() => {});
 }
 
-function findVisibleStopButton(selectors) {
+function findVisibleStopButton(selectors, composerRoot = null) {
+  if (composerRoot && composerRoot !== document) {
+    const scoped = queryAll(selectors?.stopButton || [], composerRoot);
+    const hit = scoped.find((el) => isVisible(el) && !isDisabled(el));
+    if (hit) return hit;
+  }
   const candidates = queryAll(selectors?.stopButton || []);
   return candidates.find((el) => isVisible(el) && !isDisabled(el)) || null;
 }
@@ -284,38 +290,51 @@ async function closeOverlayMenu(task = null) {
     // Angular CDK 菜单常用透明遮罩（opacity: 0），不能用 isVisible 过滤，只要有几何尺寸即点击关闭
     const backdrops = Array.from(
       document.querySelectorAll(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing, .cdk-overlay-backdrop")
+    ).filter((el) => {
+      if (!(el instanceof HTMLElement) || !el.isConnected) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    });
+    const hasOpenMenu = Boolean(
+      document.querySelector(".cdk-overlay-pane .mat-mdc-menu-panel, .cdk-overlay-pane [role='menu']")
     );
-    for (const backdrop of backdrops) {
-      if (backdrop instanceof HTMLElement && backdrop.isConnected) {
-        const rect = backdrop.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) {
-          backdrop.click();
-          await sleepFn(150);
-        }
-      }
+    // 无任何弹层/遮罩时直接返回，避免平白 sleep 150ms
+    if (backdrops.length === 0 && !hasOpenMenu) {
+      return;
     }
 
-    const activeTarget = document.activeElement instanceof HTMLElement ? document.activeElement : document.body;
-    const esc = new KeyboardEvent("keydown", {
-      key: "Escape",
-      code: "Escape",
-      keyCode: 27,
-      which: 27,
-      bubbles: true,
-      cancelable: true,
-    });
-    activeTarget.dispatchEvent(esc);
-    document.dispatchEvent(
-      new KeyboardEvent("keydown", {
+    for (const backdrop of backdrops) {
+      backdrop.click();
+      await sleepFn(120);
+    }
+
+    if (
+      document.querySelector(
+        ".cdk-overlay-backdrop.cdk-overlay-backdrop-showing, .cdk-overlay-pane .mat-mdc-menu-panel, .cdk-overlay-pane [role='menu']"
+      )
+    ) {
+      const activeTarget = document.activeElement instanceof HTMLElement ? document.activeElement : document.body;
+      const esc = new KeyboardEvent("keydown", {
         key: "Escape",
         code: "Escape",
         keyCode: 27,
         which: 27,
         bubbles: true,
         cancelable: true,
-      })
-    );
-    await sleepFn(150);
+      });
+      activeTarget.dispatchEvent(esc);
+      document.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: "Escape",
+          code: "Escape",
+          keyCode: 27,
+          which: 27,
+          bubbles: true,
+          cancelable: true,
+        })
+      );
+      await sleepFn(120);
+    }
   } catch {
     // 关闭兜底不抛出二次异常
   }
@@ -323,8 +342,8 @@ async function closeOverlayMenu(task = null) {
 
 async function switchModelMode(targetMode, selectors, task) {
   assertNotAborted(task);
-  const pickerBtn = findVisiblePickerButton(selectors);
-  const currentLabel = pickerBtn
+  let pickerBtn = findVisiblePickerButton(selectors);
+  let currentLabel = pickerBtn
     ? normalizeText(pickerBtn.innerText || pickerBtn.getAttribute("aria-label") || "")
     : "";
 
@@ -336,6 +355,19 @@ async function switchModelMode(targetMode, selectors, task) {
   const submenuKeywords = selectors.modelSubmenuKeywords?.[targetMode] || [];
   if ((!keywords || keywords.length === 0) && submenuKeywords.length === 0) {
     throw new Error(`UNKNOWN_MODE_KEYWORDS: selectors.json 中未配置 mode="${targetMode}" 的匹配关键词`);
+  }
+
+  // 页面导航/早退探测刚放行时 textbox 可能比模型切换器先水合，等待最多 6s 直到切换按钮挂载可见
+  if (!pickerBtn) {
+    const pickerWaitStart = Date.now();
+    while (!pickerBtn && Date.now() - pickerWaitStart < 6000) {
+      await cancellableSleep(200, task);
+      assertNotAborted(task);
+      pickerBtn = findVisiblePickerButton(selectors);
+    }
+    currentLabel = pickerBtn
+      ? normalizeText(pickerBtn.innerText || pickerBtn.getAttribute("aria-label") || "")
+      : "";
   }
 
   if (!pickerBtn) {
@@ -436,7 +468,22 @@ async function switchModelMode(targetMode, selectors, task) {
 
   const chosenPrimary = getOptionPrimaryText(matched) || targetMode;
   matched.click();
-  await cancellableSleep(450, task);
+  // 轮询等待模式按钮文案更新或弹层关闭（50ms 步进，上限 450ms），避免固定空等
+  const switchWaitStart = Date.now();
+  while (Date.now() - switchWaitStart < 450) {
+    await cancellableSleep(50, task);
+    assertNotAborted(task);
+    const probeBtn = findVisiblePickerButton(selectors);
+    const probeLabel = probeBtn ? normalizeText(probeBtn.innerText || "") : "";
+    const overlayOpen = Boolean(
+      document.querySelector(
+        ".cdk-overlay-backdrop.cdk-overlay-backdrop-showing, .cdk-overlay-pane .mat-mdc-menu-panel, .cdk-overlay-pane [role='menu']"
+      )
+    );
+    if (!overlayOpen && probeLabel && probeLabel !== currentLabel) {
+      break;
+    }
+  }
   assertNotAborted(task);
 
   // 若仍有显示中的 CDK backdrop 或嵌套菜单面板再清理一次，不反点 pickerBtn
@@ -446,7 +493,7 @@ async function switchModelMode(targetMode, selectors, task) {
     )
   ) {
     await closeOverlayMenu(task);
-    await cancellableSleep(200, task);
+    await cancellableSleep(150, task);
   }
 
   const updatedBtn = findVisiblePickerButton(selectors);
@@ -569,6 +616,132 @@ function pickCandidateFileInputs(selectors, composerRoot) {
   });
 }
 
+const UPLOAD_ERROR_TEXT_RE =
+  /error|fail|unable|couldn['’]t|can['’]t|retry|try again|unsupported|失败|错误|无法|重试|上传.*失败|出错/i;
+const TOAST_SELECTORS = [
+  ".cdk-overlay-container mat-snack-bar-container",
+  ".cdk-overlay-container [role='alert']",
+  "mat-snack-bar-container",
+];
+const NON_REMOVE_CHIP_BTN_RE = /retry|重试|preview|open|view|预览|打开|查看/i;
+
+function collectVisibleErrorToasts() {
+  const set = new Set();
+  for (const el of queryAll(TOAST_SELECTORS)) {
+    if (isVisible(el)) set.add(el);
+  }
+  return set;
+}
+
+function detectUploadError(composerRoot, baselineToasts = null) {
+  const chipErrSelectors = [
+    "uploader-file-preview [class*='error']",
+    "file-preview [class*='error']",
+    "uploader-file-preview [aria-label*='重试']",
+    "uploader-file-preview [aria-label*='Retry']",
+    "file-preview [aria-label*='重试']",
+    "file-preview [aria-label*='Retry']",
+  ];
+  const chipErr = queryFirst(chipErrSelectors, composerRoot);
+  if (chipErr && isVisible(chipErr) && !isInsideChatHistory(chipErr)) {
+    return normalizeText(chipErr.innerText || chipErr.getAttribute("aria-label") || "chip_error").slice(0, 120);
+  }
+
+  for (const el of queryAll(TOAST_SELECTORS)) {
+    if (baselineToasts && baselineToasts.has(el)) continue;
+    if (!isVisible(el)) continue;
+    const text = normalizeText(el.innerText || el.textContent || "");
+    if (text && UPLOAD_ERROR_TEXT_RE.test(text)) {
+      return text.slice(0, 120);
+    }
+  }
+  return "";
+}
+
+async function clearComposerAttachments(composerRoot, selectors, beforeChips, task) {
+  const chipSelectors = getMergedChipSelectors(selectors);
+
+  // 第 1 级：仅点击明确语义的删除/移除/取消按钮，避免误点芯片上的「预览」或「重试」按钮
+  const exactRemoveSelectors = [
+    "button[aria-label*='Remove file']",
+    "button[aria-label*='移除文件']",
+    "button[aria-label*='删除文件']",
+    "uploader-file-preview button[aria-label*='Remove']",
+    "uploader-file-preview button[aria-label*='Delete']",
+    "uploader-file-preview button[aria-label*='Close']",
+    "uploader-file-preview button[aria-label*='Cancel']",
+    "uploader-file-preview button[aria-label*='移除']",
+    "uploader-file-preview button[aria-label*='删除']",
+    "uploader-file-preview button[aria-label*='取消']",
+    "file-preview button[aria-label*='Remove']",
+    "file-preview button[aria-label*='Delete']",
+    "file-preview button[aria-label*='Close']",
+    "file-preview button[aria-label*='Cancel']",
+    "file-preview button[aria-label*='移除']",
+    "file-preview button[aria-label*='删除']",
+    "file-preview button[aria-label*='取消']",
+    "uploader-file-preview button[data-test-id*='remove']",
+    "uploader-file-preview button[data-test-id*='delete']",
+    "uploader-file-preview button[data-test-id*='cancel']",
+  ];
+
+  const exactButtons = queryAll(exactRemoveSelectors, composerRoot).filter(
+    (el) => el instanceof HTMLElement && isVisible(el) && !isInsideChatHistory(el)
+  );
+  for (const btn of exactButtons) {
+    if (countVisibleComposerChips(composerRoot, chipSelectors) <= beforeChips) break;
+    try {
+      btn.click();
+    } catch {
+      // 忽略已卸载节点
+    }
+  }
+
+  // 第 2 级：仅当精确选择器一个都未命中且芯片仍残留时，兜底扫描芯片内按钮并严格排除预览/重试按钮
+  if (exactButtons.length === 0 && countVisibleComposerChips(composerRoot, chipSelectors) > beforeChips) {
+    const fallbackButtons = queryAll(
+      ["uploader-file-preview button", "file-preview button", "[data-test-id='file-preview'] button"],
+      composerRoot
+    ).filter((el) => {
+      if (!(el instanceof HTMLElement) || !isVisible(el) || isInsideChatHistory(el)) return false;
+      const desc = `${el.getAttribute("aria-label") || ""} ${el.innerText || ""}`;
+      return !NON_REMOVE_CHIP_BTN_RE.test(desc);
+    });
+    for (const btn of fallbackButtons) {
+      if (countVisibleComposerChips(composerRoot, chipSelectors) <= beforeChips) break;
+      try {
+        btn.click();
+      } catch {
+        // ignore
+      }
+      await cancellableSleep(120, task);
+    }
+  }
+
+  // 尝试关闭残留的错误 snackbar（点击非重试关闭按钮 + Escape）
+  const toastButtons = queryAll(["mat-snack-bar-container button", ".cdk-overlay-container mat-snack-bar-container button"]);
+  for (const btn of toastButtons) {
+    if (!(btn instanceof HTMLElement) || !isVisible(btn)) continue;
+    const desc = `${btn.getAttribute("aria-label") || ""} ${btn.innerText || ""}`;
+    if (!/retry|重试/i.test(desc)) {
+      try {
+        btn.click();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const start = Date.now();
+  while (Date.now() - start < 2000) {
+    assertNotAborted(task);
+    if (countVisibleComposerChips(composerRoot, chipSelectors) <= beforeChips) {
+      return;
+    }
+    await cancellableSleep(200, task);
+  }
+}
+
 async function waitForAttachmentReady(
   selectors,
   composerRoot,
@@ -576,26 +749,36 @@ async function waitForAttachmentReady(
   beforeChips,
   filenameMarker,
   task,
-  { detectTimeoutMs = 8000, uploadTimeoutMs = 15000 } = {}
+  { detectTimeoutMs = 8000, uploadTimeoutMs = 15000, requireSendEnabled = false, baselineToasts = null } = {}
 ) {
   const chipSelectors = getMergedChipSelectors(selectors);
   const start = Date.now();
-  let chipDetected = chipSelectors.length === 0;
-  let nameMatched = false;
-  let chipDetectedAt = chipDetected ? start : 0;
+  let everSawChip = chipSelectors.length === 0;
+  let firstChipSeenAt = everSawChip ? start : 0;
+  let readySince = 0;
   let sawSpinner = false;
   let uploading = false;
   let nowChips = beforeChips;
+  let nameMatched = false;
+  let chipAlive = everSawChip;
+  let sendBtnEnabled = false;
+  let uploadErrorText = "";
+  let disappearedTicks = 0;
 
   const inspect = () => {
+    const now = Date.now();
     nowChips = countVisibleComposerChips(composerRoot, chipSelectors);
-    if (!nameMatched && filenameMarker) {
-      nameMatched = composerHasFilenameMarker(composerRoot, textbox, filenameMarker);
+    nameMatched = filenameMarker ? composerHasFilenameMarker(composerRoot, textbox, filenameMarker) : false;
+    chipAlive = chipSelectors.length === 0 ? true : nowChips > beforeChips || nameMatched;
+
+    if (chipAlive) {
+      if (!everSawChip) {
+        everSawChip = true;
+        firstChipSeenAt = now;
+      }
+      disappearedTicks = 0;
     }
-    if (!chipDetected && (nowChips > beforeChips || nameMatched)) {
-      chipDetected = true;
-      chipDetectedAt = Date.now();
-    }
+
     const uploadSpinner = queryFirst(
       [
         "mat-progress-bar",
@@ -611,8 +794,31 @@ async function waitForAttachmentReady(
     uploading = Boolean(uploadSpinner && isVisible(uploadSpinner) && !isInsideChatHistory(uploadSpinner));
     if (uploading) sawSpinner = true;
 
-    const settled = chipDetected && !uploading && Date.now() - chipDetectedAt >= 600;
-    return { ready: settled, chipDetected, nameMatched, uploading, sawSpinner, nowChips };
+    uploadErrorText = detectUploadError(composerRoot, baselineToasts);
+    sendBtnEnabled = Boolean(findEnabledSendButton(selectors, textbox));
+
+    const sendGateOk = !requireSendEnabled || sendBtnEnabled;
+    const allReadyNow = chipAlive && !uploading && !uploadErrorText && sendGateOk;
+    // 严格要求 4 个就绪条件同时连续满足 >= 800ms，避免芯片刚挂载而 sendBtn 尚未异步置灰时抢跑
+    if (allReadyNow) {
+      if (!readySince) readySince = now;
+    } else {
+      readySince = 0;
+    }
+    const settled = allReadyNow && readySince > 0 && now - readySince >= 800;
+
+    return {
+      ready: settled,
+      chipDetected: everSawChip,
+      chipAlive,
+      nameMatched,
+      uploading,
+      sawSpinner,
+      nowChips,
+      sendBtnEnabled,
+      uploadErrorText,
+      failureReason: "",
+    };
   };
 
   let state = inspect();
@@ -626,11 +832,23 @@ async function waitForAttachmentReady(
     state = inspect();
     if (state.ready) return state;
 
+    // 1. 检测到网页端显式上传错误（如 ProcessFile 报错芯片或新弹出的错误 snackbar），立即失败进入重试
+    if (state.uploadErrorText) {
+      return { ...state, ready: false, failureReason: "process_file_error" };
+    }
+
+    // 2. 曾挂载过附件芯片但随后消失（ProcessFile 报错被前端自动卸载），连续 2 拍确认后立即失败
+    if (everSawChip && !state.chipAlive && !state.uploading) {
+      disappearedTicks++;
+      if (disappearedTicks >= 2) {
+        return { ...state, ready: false, failureReason: "chip_disappeared" };
+      }
+    }
+
     const now = Date.now();
-    // 未检测到任何卡片或上传进度条时按 detectTimeoutMs 快速切换回退策略；
-    // 一旦检测到卡片或进度条，则放宽至 uploadTimeoutMs（并在卡片出现后再给至少 12s 完成上传）
-    const activeDeadline = chipDetected
-      ? Math.max(start + uploadTimeoutMs, chipDetectedAt + 12000)
+    // 使用不可变的 firstChipSeenAt 计算超时，防止芯片闪烁无限拉长 deadline
+    const activeDeadline = everSawChip
+      ? Math.max(start + uploadTimeoutMs, firstChipSeenAt + 12000)
       : sawSpinner
         ? start + uploadTimeoutMs
         : start + detectTimeoutMs;
@@ -639,26 +857,42 @@ async function waitForAttachmentReady(
   }
 
   state = inspect();
-  // 若卡片已挂载且当前无上传进度条，仅差几百毫秒未满 settle 静默窗，补等 600ms 复检，避免误杀
-  if (state.chipDetected && !state.uploading && !state.ready) {
-    await cancellableSleep(600, task);
+  if (state.uploadErrorText) {
+    return { ...state, ready: false, failureReason: "process_file_error" };
+  }
+  if (everSawChip && !state.chipAlive && !state.uploading) {
+    return { ...state, ready: false, failureReason: "chip_disappeared" };
+  }
+  if (state.chipAlive && !state.uploading && (!requireSendEnabled || state.sendBtnEnabled) && !state.ready) {
+    await cancellableSleep(800, task);
     assertNotAborted(task);
     state = inspect();
-    if (state.chipDetected && !state.uploading) {
+    if (state.chipAlive && !state.uploading && !state.uploadErrorText && (!requireSendEnabled || state.sendBtnEnabled)) {
       return { ...state, ready: true };
     }
+  }
+  if (state.chipAlive && !state.uploading && requireSendEnabled && !state.sendBtnEnabled) {
+    return { ...state, ready: false, failureReason: "send_btn_still_disabled" };
   }
   return state;
 }
 
-async function attachBundleFile(textbox, selectors, bundleName, bundleText, task) {
+async function attachBundleFileOnce(
+  textbox,
+  selectors,
+  bundleName,
+  bundleText,
+  task,
+  { requireSendEnabled = false, beforeChips = null } = {}
+) {
   assertNotAborted(task);
   const composerRoot = findComposerRoot(textbox);
   const chipSelectors = getMergedChipSelectors(selectors);
-  const beforeChips = countVisibleComposerChips(composerRoot, chipSelectors);
+  const baselineChips = beforeChips !== null ? beforeChips : countVisibleComposerChips(composerRoot, chipSelectors);
+  // 注入前快照已存在的 toast 节点，避免前一次失败残留的 snackbar 误杀本次重试
+  const baselineToasts = collectVisibleErrorToasts();
   const uploadTimeoutMs = Math.min(30000, Math.max(15000, Math.round(bundleText.length / 15)));
   const detectTimeoutMs = 8000;
-  const sizeKb = Math.max(1, Math.round(bundleText.length / 1024));
   const { filename, marker } = makeUniqueUploadFilename(bundleName);
 
   const createDataTransfer = () => {
@@ -673,10 +907,14 @@ async function attachBundleFile(textbox, selectors, bundleName, bundleText, task
   let res = {
     ready: false,
     chipDetected: false,
+    chipAlive: false,
     nameMatched: false,
     uploading: false,
     sawSpinner: false,
-    nowChips: beforeChips,
+    nowChips: baselineChips,
+    sendBtnEnabled: false,
+    uploadErrorText: "",
+    failureReason: "",
   };
   const tried = [];
 
@@ -698,43 +936,18 @@ async function attachBundleFile(textbox, selectors, bundleName, bundleText, task
       selectors,
       composerRoot,
       textbox,
-      beforeChips,
+      baselineChips,
       marker,
       task,
-      { detectTimeoutMs, uploadTimeoutMs }
+      { detectTimeoutMs, uploadTimeoutMs, requireSendEnabled, baselineToasts }
     );
     assertNotAborted(task);
-    if (res.ready) return;
-    if (res.chipDetected || res.sawSpinner) break;
+    if (res.ready) return { ok: true, res, tried, fileInputsCount: fileInputs.length, beforeChips: baselineChips };
+    if (res.chipDetected || res.sawSpinner || res.failureReason) break;
   }
 
-  // 2. 若 fileInput 未挂载任何附件卡片，回退到 ClipboardEvent("paste")
-  if (!res.chipDetected) {
-    tried.push("paste");
-    const liveBox = textbox && textbox.isConnected ? textbox : await waitForTextbox(selectors, task, 5000);
-    liveBox.focus();
-    const dt = createDataTransfer();
-    const pasteEvent = new ClipboardEvent("paste", {
-      bubbles: true,
-      cancelable: true,
-      clipboardData: dt,
-    });
-    liveBox.dispatchEvent(pasteEvent);
-    res = await waitForAttachmentReady(
-      selectors,
-      composerRoot,
-      liveBox,
-      beforeChips,
-      marker,
-      task,
-      { detectTimeoutMs, uploadTimeoutMs }
-    );
-    assertNotAborted(task);
-    if (res.ready) return;
-  }
-
-  // 3. 若 paste 仍未挂载卡片，回退到 DragEvent("dragenter" + "dragover" + "drop")
-  if (!res.chipDetected) {
+  // 2. 若 fileInput 未挂载任何附件卡片，优先尝试 DragEvent("drop")（不影响已填入输入框的文本）
+  if (!res.chipDetected && !res.failureReason) {
     tried.push("drop");
     const liveBox = textbox && textbox.isConnected ? textbox : await waitForTextbox(selectors, task, 5000);
     const dropTarget = composerRoot !== document ? composerRoot : liveBox;
@@ -751,16 +964,123 @@ async function attachBundleFile(textbox, selectors, bundleName, bundleText, task
       selectors,
       composerRoot,
       liveBox,
-      beforeChips,
+      baselineChips,
       marker,
       task,
-      { detectTimeoutMs, uploadTimeoutMs }
+      { detectTimeoutMs, uploadTimeoutMs, requireSendEnabled, baselineToasts }
     );
     assertNotAborted(task);
-    if (res.ready) return;
+    if (res.ready) return { ok: true, res, tried, fileInputsCount: fileInputs.length, beforeChips: baselineChips };
   }
 
-  const diag = `fileInputs=${fileInputs.length}, strategies=${tried.join("+") || "none"}, beforeChips=${beforeChips}, nowChips=${res.nowChips}, chipDetected=${res.chipDetected ? 1 : 0}, nameMatched=${res.nameMatched ? 1 : 0}, sawSpinner=${res.sawSpinner ? 1 : 0}, uploading=${res.uploading ? 1 : 0}, composerTags=${summarizeComposerTags(composerRoot)}`;
+  // 3. 若 drop 仍未挂载卡片，回退到 ClipboardEvent("paste")（先将光标折叠到末尾避免覆盖已填 Prompt）
+  if (!res.chipDetected && !res.failureReason) {
+    tried.push("paste");
+    const liveBox = textbox && textbox.isConnected ? textbox : await waitForTextbox(selectors, task, 5000);
+    liveBox.focus();
+    try {
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(liveBox);
+        range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } catch {
+      // ignore selection failure
+    }
+    const dt = createDataTransfer();
+    const pasteEvent = new ClipboardEvent("paste", {
+      bubbles: true,
+      cancelable: true,
+      clipboardData: dt,
+    });
+    liveBox.dispatchEvent(pasteEvent);
+    res = await waitForAttachmentReady(
+      selectors,
+      composerRoot,
+      liveBox,
+      baselineChips,
+      marker,
+      task,
+      { detectTimeoutMs, uploadTimeoutMs, requireSendEnabled, baselineToasts }
+    );
+    assertNotAborted(task);
+    if (res.ready) return { ok: true, res, tried, fileInputsCount: fileInputs.length, beforeChips: baselineChips };
+  }
+
+  return { ok: false, res, tried, fileInputsCount: fileInputs.length, beforeChips: baselineChips };
+}
+
+async function attachBundleFileWithRetry(
+  textbox,
+  selectors,
+  bundleName,
+  bundleText,
+  prompt,
+  task,
+  { jobId, activeMode, requireSendEnabled = false } = {}
+) {
+  const sizeKb = Math.max(1, Math.round(bundleText.length / 1024));
+  const retryBackoffsMs = [1500, 3500];
+  let lastAttempt = null;
+  let liveBox = textbox;
+  const chipSelectors = getMergedChipSelectors(selectors);
+  // 在重试循环外一次性采样初始芯片基线，防止上一次清理失败残留的坏芯片在后续重试中不断叠加
+  const initialBaselineChips = countVisibleComposerChips(findComposerRoot(liveBox), chipSelectors);
+
+  for (let attempt = 0; attempt <= retryBackoffsMs.length; attempt++) {
+    assertNotAborted(task);
+    if (attempt > 0) {
+      if (jobId) {
+        reportProgress(jobId, `uploading_bundle [retry=${attempt}/${retryBackoffsMs.length}]`, activeMode);
+      }
+      await cancellableSleep(retryBackoffsMs[attempt - 1], task);
+      assertNotAborted(task);
+      liveBox = liveBox && liveBox.isConnected ? liveBox : await waitForTextbox(selectors, task, 5000);
+      const retryRoot = findComposerRoot(liveBox);
+      if (countVisibleComposerChips(retryRoot, chipSelectors) > initialBaselineChips) {
+        await clearComposerAttachments(retryRoot, selectors, initialBaselineChips, task);
+      }
+      if (normalizeText(liveBox.innerText || liveBox.textContent || "") === "" && prompt) {
+        fillPrompt(liveBox, prompt);
+        await cancellableSleep(250, task);
+      }
+    }
+
+    const composerRoot = findComposerRoot(liveBox);
+    const attemptRes = await attachBundleFileOnce(liveBox, selectors, bundleName, bundleText, task, {
+      requireSendEnabled,
+      beforeChips: initialBaselineChips,
+    });
+    lastAttempt = attemptRes;
+    if (attemptRes.ok) {
+      return;
+    }
+
+    // 失败后立即清理残留芯片/错误提示，避免污染下一次重试或留脏状态
+    await clearComposerAttachments(composerRoot, selectors, initialBaselineChips, task);
+  }
+
+  const res = lastAttempt?.res || {};
+  const composerRoot = findComposerRoot(liveBox);
+  const diag = [
+    `attempts=${retryBackoffsMs.length + 1}`,
+    `reason=${res.failureReason || (res.uploading ? "upload_timeout" : "no_chip")}`,
+    `fileInputs=${lastAttempt?.fileInputsCount ?? 0}`,
+    `strategies=${(lastAttempt?.tried || []).join("+") || "none"}`,
+    `beforeChips=${lastAttempt?.beforeChips ?? 0}`,
+    `nowChips=${res.nowChips ?? 0}`,
+    `chipDetected=${res.chipDetected ? 1 : 0}`,
+    `chipAlive=${res.chipAlive ? 1 : 0}`,
+    `nameMatched=${res.nameMatched ? 1 : 0}`,
+    `sawSpinner=${res.sawSpinner ? 1 : 0}`,
+    `uploading=${res.uploading ? 1 : 0}`,
+    `sendBtnEnabled=${res.sendBtnEnabled ? 1 : 0}`,
+    ...(res.uploadErrorText ? [`pageErr="${res.uploadErrorText}"`] : []),
+    `composerTags=${summarizeComposerTags(composerRoot)}`,
+  ].join(", ");
 
   if (res.chipDetected && res.uploading) {
     throw new Error(
@@ -768,7 +1088,7 @@ async function attachBundleFile(textbox, selectors, bundleName, bundleText, task
     );
   }
   throw new Error(
-    `ATTACHMENT_UPLOAD_FAILED: 未检测到附件卡片挂载（${sizeKb}KB，${diag}），已中止发送防止空发裸 Prompt`
+    `ATTACHMENT_UPLOAD_FAILED: 附件上传失败（${sizeKb}KB，${diag}），已清理残留并中止发送防止空发裸 Prompt`
   );
 }
 
@@ -911,12 +1231,12 @@ async function clickSendAndVerify(textbox, selectors, beforeResponseCount, task,
     await closeOverlayMenu(task);
   }
 
-  // 等待发送按钮进入可点击态（带附件时放宽至 15s，避免附件后台上传尚未完成就提前点发送）
-  const maxReadyWaitMs = hasAttachment ? 15000 : 4000;
+  // 等待发送按钮进入可点击态（带附件时 attachBundleFileWithRetry 已做过门控，此处最多再等 6s）
+  const maxReadyWaitMs = hasAttachment ? 6000 : 4000;
   const readyStart = Date.now();
   while (!findEnabledSendButton(selectors, textbox) && Date.now() - readyStart < maxReadyWaitMs) {
     assertNotAborted(task);
-    await cancellableSleep(250, task);
+    await cancellableSleep(200, task);
   }
   if (!findEnabledSendButton(selectors, textbox)) {
     const liveBox = textbox && textbox.isConnected ? textbox : queryFirst(selectors.textbox);
@@ -926,45 +1246,83 @@ async function clickSendAndVerify(textbox, selectors, beforeResponseCount, task,
       await cancellableSleep(300, task);
     }
   }
+  if (hasAttachment && !findEnabledSendButton(selectors, textbox)) {
+    const composerSend = findComposerSendButton(textbox, selectors);
+    const composerRoot = findComposerRoot(textbox);
+    const pageErr = detectUploadError(composerRoot);
+    throw new Error(
+      `ATTACHMENT_UPLOAD_FAILED: 附件阶段后发送按钮仍不可用（sendBtn=${describeButton(composerSend)}${pageErr ? `, pageErr="${pageErr}"` : ""}），已中止发送防止误走 Enter`
+    );
+  }
 
   const beforeUserCount = queryFirstGroup(selectors.userQuery || []).length;
-  await cancellableSleep(250, task);
   assertNotAborted(task);
   triggerSend(textbox, selectors, { preferEnter: false });
 
   const verifyStart = Date.now();
+  let nudgedTab = false;
+  let nudgedPrevTabId = null;
   let retriedPointerClick = false;
   let retriedEnter = false;
   let retriedLateClick = false;
   let checks = 0;
-  const maxVerifyMs = hasAttachment ? 12000 : 8000;
+  const maxVerifyMs = hasAttachment ? 14000 : 10000;
 
-  while (Date.now() - verifyStart < maxVerifyMs || checks < 6) {
-    assertNotAborted(task);
+  try {
+    while (Date.now() - verifyStart < maxVerifyMs || checks < 6) {
+      assertNotAborted(task);
+      if (isMessageSent(textbox, selectors, beforeUserCount, beforeResponseCount)) {
+        return;
+      }
+
+      const elapsed = Date.now() - verifyStart;
+      // 若标签页在 Chrome 后台（inactive）导致 rAF/Angular 提交被节流挂起，先短切 active 冲刷首击，防止误报 SEND_FAILED 与重复双发
+      if (!nudgedTab && elapsed >= 1800) {
+        nudgedTab = true;
+        const nudgeRes = await chrome.runtime.sendMessage({ type: "NUDGE_TAB_ACTIVE" }).catch(() => null);
+        if (nudgeRes && nudgeRes.nudged) {
+          if (typeof nudgeRes.prevTabId === "number") {
+            nudgedPrevTabId = nudgeRes.prevTabId;
+          }
+          const flushStart = Date.now();
+          while (Date.now() - flushStart < 1200) {
+            assertNotAborted(task);
+            if (isMessageSent(textbox, selectors, beforeUserCount, beforeResponseCount)) {
+              return;
+            }
+            await cancellableSleep(200, task);
+          }
+          if (isMessageSent(textbox, selectors, beforeUserCount, beforeResponseCount)) {
+            return;
+          }
+        }
+      }
+
+      const postNudgeElapsed = Date.now() - verifyStart;
+      if (!retriedPointerClick && (postNudgeElapsed >= 3500 || checks === 4)) {
+        retriedPointerClick = true;
+        triggerSend(textbox, selectors, { preferEnter: false, usePointerEvents: true });
+      } else if (!retriedEnter && (postNudgeElapsed >= 5500 || checks === 6)) {
+        retriedEnter = true;
+        triggerSend(textbox, selectors, { preferEnter: true });
+      } else if (hasAttachment && !retriedLateClick && postNudgeElapsed >= 7500) {
+        retriedLateClick = true;
+        triggerSend(textbox, selectors, { preferEnter: false, usePointerEvents: true });
+      }
+
+      if (postNudgeElapsed >= maxVerifyMs && checks >= 6) break;
+      await cancellableSleep(300, task);
+      checks++;
+    }
+
+    // 退出循环前必须再做一次最终状态复检，防止最后一次 sleep 后消息刚好发出却误报 SEND_FAILED (boxLen=0)
     if (isMessageSent(textbox, selectors, beforeUserCount, beforeResponseCount)) {
       return;
     }
-
-    const elapsed = Date.now() - verifyStart;
-    if (!retriedPointerClick && (elapsed >= 2000 || checks === 3)) {
-      retriedPointerClick = true;
-      triggerSend(textbox, selectors, { preferEnter: false, usePointerEvents: true });
-    } else if (!retriedEnter && (elapsed >= 4500 || checks === 5)) {
-      retriedEnter = true;
-      triggerSend(textbox, selectors, { preferEnter: true });
-    } else if (hasAttachment && !retriedLateClick && elapsed >= 8000) {
-      retriedLateClick = true;
-      triggerSend(textbox, selectors, { preferEnter: false, usePointerEvents: true });
+  } finally {
+    if (nudgedPrevTabId !== null) {
+      chrome.runtime.sendMessage({ type: "RESTORE_TAB_ACTIVE", prevTabId: nudgedPrevTabId }).catch(() => {});
     }
-
-    if (elapsed >= maxVerifyMs && checks >= 6) break;
-    await cancellableSleep(300, task);
-    checks++;
-  }
-
-  // 退出循环前必须再做一次最终状态复检，防止最后一次 sleep 后消息刚好发出却误报 SEND_FAILED (boxLen=0)
-  if (isMessageSent(textbox, selectors, beforeUserCount, beforeResponseCount)) {
-    return;
   }
 
   const composerSend = findComposerSendButton(textbox, selectors);
@@ -984,10 +1342,12 @@ async function clickSendAndVerify(textbox, selectors, beforeResponseCount, task,
   );
 }
 
-function getResponseBodyText(responseEl) {
+function getResponseBodyText(responseEl, { fast = false } = {}) {
   if (!responseEl) return "";
+  const readText = (el) => (fast ? el.textContent || "" : el.innerText || el.textContent || "").trim();
+
   if (responseEl.matches("message-content") && !responseEl.closest("model-thoughts")) {
-    return (responseEl.innerText || responseEl.textContent || "").trim();
+    return readText(responseEl);
   }
   // 严格排除 <model-thoughts> 内折叠的思考块 <message-content>，只读取真实回答正文
   const nonThoughtContents = Array.from(responseEl.querySelectorAll("message-content")).filter(
@@ -995,18 +1355,24 @@ function getResponseBodyText(responseEl) {
   );
   if (nonThoughtContents.length > 0) {
     const joined = nonThoughtContents
-      .map((el) => (el.innerText || el.textContent || "").trim())
+      .map((el) => readText(el))
       .filter(Boolean)
       .join("\n\n")
       .trim();
     if (joined) return joined;
+  }
+  // 关键修复：若存在 <model-thoughts> 且尚无任何非思考正文节点，说明仍处于纯思考阶段，
+  // 必须直接返回 ""；fast 巡检模式下若尚无任何非思考 <message-content> 节点也返回 ""，
+  // 避免读取空响应壳内的按钮/操作栏 textContent 误判正文已开始输出
+  if (responseEl.querySelector("model-thoughts") || fast) {
+    return "";
   }
   const clone = responseEl.cloneNode(true);
   if (clone instanceof HTMLElement) {
     clone.querySelectorAll("model-thoughts, message-actions, button").forEach((n) => n.remove());
     return (clone.innerText || clone.textContent || "").trim();
   }
-  return (responseEl.innerText || responseEl.textContent || "").trim();
+  return readText(responseEl);
 }
 
 function isThinkingActive(latestResponseEl, selectors) {
@@ -1054,19 +1420,41 @@ async function waitForGenerationComplete(
   let lastHeartbeatAt = 0;
   let lastBasePhase = "";
 
-  // DOM 变化时立即唤醒等待检查（配合 background.js 的 TASK_TICK，彻底不受后台标签页降频影响）
+  const composerRoot = findComposerRoot(queryFirst(selectors.textbox));
+  let lastStopVisible = false;
+
+  // 仅监听 DOM 节点增删（移除 characterData: true），避免 85KB 流式打字时 3.3Hz 高频唤醒与页面抢 CPU；
+  // 仅在尚未开始、刚停笔（stop 消失）或距上次唤醒 >= 1000ms 时唤醒
   let observer = null;
   let lastMutateWakeAt = 0;
+  let lastStopProbeAt = 0;
   try {
     observer = new MutationObserver(() => {
       const now = Date.now();
-      if (now - lastMutateWakeAt >= 300) {
+      if (!started) {
+        if (now - lastMutateWakeAt >= 300) {
+          lastMutateWakeAt = now;
+          wakeDueSleepWaiters(task, now, true);
+        }
+        return;
+      }
+      if (lastStopVisible) {
+        // 先更新探测时间戳再查 DOM 几何属性，保证流式输出期间最多每 400ms 探测一次停笔状态
+        if (now - lastStopProbeAt < 400) return;
+        lastStopProbeAt = now;
+        if (!findVisibleStopButton(selectors, composerRoot)) {
+          lastMutateWakeAt = now;
+          wakeDueSleepWaiters(task, now, true);
+        }
+        return;
+      }
+      if (now - lastMutateWakeAt >= 400) {
         lastMutateWakeAt = now;
         wakeDueSleepWaiters(task, now, true);
       }
     });
     if (document.body) {
-      observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+      observer.observe(document.body, { childList: true, subtree: true });
     }
   } catch {
     observer = null;
@@ -1077,7 +1465,8 @@ async function waitForGenerationComplete(
       assertNotAborted(task);
 
       const now = Date.now();
-      const stopVisible = Boolean(findVisibleStopButton(selectors));
+      const stopVisible = Boolean(findVisibleStopButton(selectors, composerRoot));
+      lastStopVisible = stopVisible;
       const responses = queryFirstGroup(selectors.responseContainer);
       const latest = responses.length > beforeCount ? responses[responses.length - 1] : null;
       const thinkingVisible = isThinkingActive(latest, selectors);
@@ -1086,7 +1475,8 @@ async function waitForGenerationComplete(
         started = true;
       }
 
-      const currentText = getResponseBodyText(latest);
+      // 流式巡检改用 textContent（fast: true）消除 85KB 高亮代码块的同步 Layout Reflow
+      const currentText = getResponseBodyText(latest, { fast: true });
 
       if (currentText !== lastText) {
         lastText = currentText;
@@ -1133,7 +1523,9 @@ async function waitForGenerationComplete(
         ? "waiting_start"
         : thinkingVisible || (stopVisible && currentText.length === 0)
           ? "thinking"
-          : "generating";
+          : !stopVisible && currentText.length > 0
+            ? "settling"
+            : "generating";
 
       if (basePhase !== lastBasePhase || now - lastHeartbeatAt >= 10000) {
         lastBasePhase = basePhase;
@@ -1142,20 +1534,19 @@ async function waitForGenerationComplete(
         reportProgress(jobId, phase, activeMode);
       }
 
-      if (
-        started &&
-        latest &&
-        !stopVisible &&
-        !thinkingVisible &&
-        currentText.length > 0 &&
-        idleMs >= 3000
-      ) {
-        await cancellableSleep(500, task);
-        assertNotAborted(task);
-        return latest;
+      if (started && latest && !stopVisible && !thinkingVisible && currentText.length > 0) {
+        const scope = latest.closest("model-response") || latest;
+        const copyReady = Boolean(findScopedCopyButton(scope, selectors));
+        // Gemini 底部 copyButton 仅在回答彻底定稿后渲染；命中时静默窗压缩至 800ms（无 copyButton 时保留 2500ms 兜底）
+        if ((copyReady && idleMs >= 800) || idleMs >= 2500) {
+          assertNotAborted(task);
+          return latest;
+        }
       }
 
-      await cancellableSleep(800, task);
+      // 活跃流式期间用 1000ms 节拍减少 CPU 竞争；等待开始或刚停笔收尾阶段用 400ms 尽快定稿
+      const pollMs = started && stopVisible ? 1000 : 400;
+      await cancellableSleep(pollMs, task);
     }
 
     throw new Error(
@@ -1323,7 +1714,6 @@ function extractDomAsMarkdown(responseEl) {
     .map((root) => serializeDomNodeToMarkdown(root))
     .join("\n\n")
     .replace(/\r\n/g, "\n")
-    .replace(/\n{3,}/g, "\n\n")
     .trim();
 
   return raw || getResponseBodyText(responseEl);
@@ -1398,20 +1788,48 @@ async function executeTaskAsync(msg, task) {
       textbox = (await waitForTextbox(selectors, task, 5000)) || textbox;
     }
 
-    // 续聊场景等待 SPA 历史轮次水合稳定后再采样 beforeCount
-    const beforeCount = msg.isFollowUp
+    // 仅在实际发生页面导航/重载的续聊场景等待 SPA 历史水合，同页续聊直接采样省 ~1.1s
+    const shouldHydrate = msg.needsHydrate !== undefined ? Boolean(msg.needsHydrate) : Boolean(msg.isFollowUp);
+    const beforeCount = shouldHydrate
       ? await waitForHistoryHydrated(selectors, task)
       : queryFirstGroup(selectors.responseContainer).length;
 
     if (msg.bundleText) {
+      // 先填 Prompt 激活发送按钮，再上传附件，使 sendBtn 可用态成为 ProcessFile 成功的端到端真值门控
       reportProgress(jobId, "uploading_bundle", activeMode);
-      await attachBundleFile(textbox, selectors, msg.bundleName, msg.bundleText, task);
+      assertNotAborted(task);
+      textbox = await waitForTextbox(selectors, task, 5000);
+      fillPrompt(textbox, msg.prompt);
+      const activateStart = Date.now();
+      while (!findEnabledSendButton(selectors, textbox) && Date.now() - activateStart < 3000) {
+        assertNotAborted(task);
+        await cancellableSleep(150, task);
+      }
+      if (!findEnabledSendButton(selectors, textbox)) {
+        textbox.focus();
+        textbox.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "" }));
+        await cancellableSleep(250, task);
+      }
+      const requireSendEnabled = Boolean(findEnabledSendButton(selectors, textbox));
+      await attachBundleFileWithRetry(textbox, selectors, msg.bundleName, msg.bundleText, msg.prompt, task, {
+        jobId,
+        activeMode,
+        requireSendEnabled,
+      });
+
+      reportProgress(jobId, "sending_prompt", activeMode);
+      assertNotAborted(task);
+      textbox = await waitForTextbox(selectors, task, 5000);
+      if (normalizeText(textbox.innerText || textbox.textContent || "") === "") {
+        fillPrompt(textbox, msg.prompt);
+      }
+    } else {
+      reportProgress(jobId, "sending_prompt", activeMode);
+      assertNotAborted(task);
+      textbox = await waitForTextbox(selectors, task, 5000);
+      fillPrompt(textbox, msg.prompt);
     }
 
-    reportProgress(jobId, "sending_prompt", activeMode);
-    assertNotAborted(task);
-    textbox = await waitForTextbox(selectors, task, 5000);
-    fillPrompt(textbox, msg.prompt);
     await clickSendAndVerify(textbox, selectors, beforeCount, task, {
       hasAttachment: Boolean(msg.bundleText),
     });
@@ -1479,6 +1897,25 @@ async function handleCancelMessage(msg) {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "PING") {
     sendResponse({ ok: true });
+    return false;
+  }
+
+  if (msg.type === "CHECK_READY") {
+    const textboxSelectors = msg.selectors?.textbox || [
+      "rich-textarea div.ql-editor[contenteditable='true']",
+      "div.ql-editor[contenteditable='true']",
+      "div[role='textbox'][contenteditable='true']",
+    ];
+    const el = queryFirst(textboxSelectors);
+    const textboxReady = Boolean(el && isVisible(el));
+    const hasPickerSelectors = Array.isArray(msg.selectors?.modelPickerButton) && msg.selectors.modelPickerButton.length > 0;
+    const pickerReady = !hasPickerSelectors || Boolean(findVisiblePickerButton(msg.selectors));
+    sendResponse({
+      ok: true,
+      ready: textboxReady && pickerReady,
+      docId: DOC_INSTANCE_ID,
+      href: window.location.href,
+    });
     return false;
   }
 

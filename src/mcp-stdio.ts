@@ -172,9 +172,11 @@ function formatJobOutput(data: Record<string, unknown>, extraNote?: string): str
   }
   if (status === "queued" || status === "running") {
     const staleSec = Number(data.progressStaleSeconds || 0);
+    const phaseElapsedSec = Number(data.phaseElapsedSeconds || 0);
     const staleNote = staleSec >= 25 ? `, progress_stale: ${staleSec}s` : "";
+    const phaseElapsedNote = phaseElapsedSec > 0 ? `, phase_elapsed: ${phaseElapsedSec}s` : "";
     return [
-      `任务仍在 Gemini 网页端执行（status: ${status}, phase: ${data.phase || "unknown"}, elapsed: ${data.elapsedSeconds ?? 0}s${staleNote}${data.activeMode ? `, mode: ${data.activeMode}` : ""}）。`,
+      `任务仍在 Gemini 网页端执行（status: ${status}, phase: ${data.phase || "unknown"}, elapsed: ${data.elapsedSeconds ?? 0}s${phaseElapsedNote}${staleNote}${data.activeMode ? `, mode: ${data.activeMode}` : ""}）。`,
       ...(bundleSummary ? [bundleSummary] : []),
       `请继续调用 gemini_poll(job_id="${data.jobId}", wait_seconds=${DEFAULT_WAIT_SECONDS}) 获取结果，或调用 gemini_cancel(job_id="${data.jobId}") 中止任务。`,
     ].join("\n");
@@ -182,7 +184,16 @@ function formatJobOutput(data: Record<string, unknown>, extraNote?: string): str
   if (status === "cancelled") {
     return `任务已取消（job_id: ${data.jobId || "n/a"}）。`;
   }
-  return `任务失败（job_id: ${data.jobId || "n/a"}）：${String(data.error || "未知错误")}`;
+  const errText = String(data.error || "未知错误");
+  let hint = "";
+  if (errText.startsWith("ATTACHMENT_UPLOAD_FAILED") || errText.startsWith("ATTACHMENT_UPLOAD_TIMEOUT")) {
+    hint = "\n提示：扩展已自动清理残留并重试上传仍失败（常见于 Gemini ProcessFile 代理/网络瞬断），建议检查代理或将单批 files 拆小至 <=100KB 后重试。";
+  } else if (errText.startsWith("TAB_LOAD_TIMEOUT")) {
+    hint = "\n提示：页面加载超时且已标记下次自动重置标签页，可检查代理连通性后重试。";
+  } else if (errText.startsWith("SEND_FAILED")) {
+    hint = "\n提示：发送确认超时且已标记下次自动重置标签页以防串台，请确认网页端网络/登录状态后重试。";
+  }
+  return `任务失败（job_id: ${data.jobId || "n/a"}）：${errText}${hint}`;
 }
 
 const server = new McpServer({
