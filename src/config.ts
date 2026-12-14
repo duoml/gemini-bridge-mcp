@@ -3,11 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export const BRIDGE_VERSION = "0.5.0";
+export const BRIDGE_VERSION = "0.6.1";
 export const BRIDGE_DIR = path.join(os.homedir(), ".gemini-bridge");
 export const CONFIG_PATH = path.join(BRIDGE_DIR, "config.json");
 export const AUTH_PATH = path.join(BRIDGE_DIR, "auth.json");
 export const SELECTORS_PATH = path.join(BRIDGE_DIR, "selectors.json");
+export const METRICS_PATH = path.join(BRIDGE_DIR, "metrics.jsonl");
+export const MCP_LOG_PATH = path.join(BRIDGE_DIR, "mcp-stdio.log");
 
 export type ModelMode = "current" | "thinking" | "pro" | "fast";
 
@@ -16,6 +18,7 @@ export interface BridgeConfig {
   allowedExtensionIds: string[];
   minIntervalMs: number;
   taskTimeoutMs: number;
+  streamStallTimeoutMs: number;
   idleShutdownMs: number;
 }
 
@@ -40,6 +43,7 @@ const DEFAULT_CONFIG: BridgeConfig = {
   allowedExtensionIds: [],
   minIntervalMs: 3000,
   taskTimeoutMs: 900_000, // 默认允许单次深度思考最长等待 15 分钟
+  streamStallTimeoutMs: 120_000, // 正文开始流式输出后连续停滞超过 120 秒自动中止并报错
   idleShutdownMs: 0, // 0 表示不自动空闲退出；可设为正毫秒数（如 1800000）启用空闲自退
 };
 
@@ -89,8 +93,12 @@ export const DEFAULT_SELECTORS: SelectorsConfig = {
     "file-preview",
     "[data-test-id='file-preview']",
     ".file-preview-chip",
+    "[class*='file-preview']",
+    "[class*='attachment-preview']",
+    "[class*='upload-preview']",
     "button[aria-label*='Remove file']",
     "button[aria-label*='移除文件']",
+    "button[aria-label*='删除文件']",
   ],
   modelPickerButton: [
     "button[data-test-id='bard-mode-menu-button']",
@@ -125,6 +133,25 @@ export const DEFAULT_SELECTORS: SelectorsConfig = {
 
 export function ensureBridgeDir(): void {
   fs.mkdirSync(BRIDGE_DIR, { recursive: true });
+}
+
+export function appendMetricsRecord(record: Record<string, unknown>): void {
+  try {
+    ensureBridgeDir();
+    fs.appendFileSync(METRICS_PATH, `${JSON.stringify(record)}\n`, "utf8");
+  } catch {
+    // 指标写入失败不影响主流程
+  }
+}
+
+export function appendMcpLog(message: string): void {
+  try {
+    ensureBridgeDir();
+    const line = `[${new Date().toISOString()}] ${message}\n`;
+    fs.appendFileSync(MCP_LOG_PATH, line, "utf8");
+  } catch {
+    // 日志写入失败不影响主流程
+  }
 }
 
 export function loadConfig(): BridgeConfig {

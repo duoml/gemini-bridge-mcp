@@ -7,7 +7,28 @@ let reconnectTimer = null;
 let connectionState = "disconnected";
 
 const activeJobs = new Map();
+let taskTickTimer = null;
 let pendingBindResolver = null;
+
+function syncTaskTicker() {
+  if (activeJobs.size > 0 && !taskTickTimer) {
+    // 由 Service Worker 主动发送轻心跳，绕过 Chrome 后台标签页对内容脚本 setTimeout 的降频节流
+    taskTickTimer = setInterval(() => {
+      if (activeJobs.size === 0) {
+        clearInterval(taskTickTimer);
+        taskTickTimer = null;
+        return;
+      }
+      const tabIds = new Set(activeJobs.values());
+      for (const tabId of tabIds) {
+        chrome.tabs.sendMessage(tabId, { type: "TASK_TICK", now: Date.now() }).catch(() => {});
+      }
+    }, 400);
+  } else if (activeJobs.size === 0 && taskTickTimer) {
+    clearInterval(taskTickTimer);
+    taskTickTimer = null;
+  }
+}
 
 async function getSettings() {
   const res = await chrome.storage.local.get(["hubWsUrl", "token"]);
@@ -55,7 +76,8 @@ async function connectHub() {
   }
 
   connectionState = "connecting";
-  const url = `${hubWsUrl}?token=${encodeURIComponent(token)}`;
+  const extVersion = chrome.runtime.getManifest?.().version || "";
+  const url = `${hubWsUrl}?token=${encodeURIComponent(token)}${extVersion ? `&extVersion=${encodeURIComponent(extVersion)}` : ""}`;
   const socket = new WebSocket(url);
   ws = socket;
 
@@ -93,6 +115,7 @@ async function connectHub() {
     if (ws === socket) ws = null;
     connectionState = "disconnected";
     activeJobs.clear();
+    syncTaskTicker();
     if (pendingBindResolver) {
       const resolve = pendingBindResolver;
       pendingBindResolver = null;
@@ -107,12 +130,13 @@ async function connectHub() {
   };
 }
 
-function navigateAndWaitComplete(tabId, actionFn, timeoutMs = 25000) {
+function navigateAndWaitComplete(tabId, actionFn, timeoutMs = 35000) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let sawLoading = false;
     const cleanup = () => {
       clearTimeout(timer);
+      clearTimeout(spaFallbackTimer);
       chrome.tabs.onUpdated.removeListener(onUpdated);
     };
     const timer = setTimeout(() => {
@@ -121,6 +145,19 @@ function navigateAndWaitComplete(tabId, actionFn, timeoutMs = 25000) {
       cleanup();
       reject(new Error("TAB_LOAD_TIMEOUT: Gemini 页面加载超时"));
     }, timeoutMs);
+
+    // 若目标 URL 与当前同源仅触发 SPA 切换未产生 loading 事件，3.5s 后检查若已 complete 则放行
+    const spaFallbackTimer = setTimeout(() => {
+      if (settled || sawLoading) return;
+      chrome.tabs.get(tabId, (tab) => {
+        if (chrome.runtime.lastError || settled || sawLoading) return;
+        if (tab && tab.status === "complete") {
+          settled = true;
+          cleanup();
+          resolve();
+        }
+      });
+    }, 3500);
 
     const onUpdated = (updatedTabId, info) => {
       if (updatedTabId !== tabId) return;
@@ -148,7 +185,7 @@ function navigateAndWaitComplete(tabId, actionFn, timeoutMs = 25000) {
   });
 }
 
-function waitForExistingTabComplete(tabId, timeoutMs = 25000) {
+function waitForExistingTabComplete(tabId, timeoutMs = 35000) {
   return new Promise((resolve, reject) => {
     let settled = false;
     const cleanup = () => {
@@ -223,6 +260,9 @@ async function getOrPrepareDedicatedTab(conversationUrl) {
     await chrome.storage.session.set({ dedicatedTabId: tab.id });
   }
 
+  // 防止 Chrome Memory Saver 在后台丢弃专用标签页
+  chrome.tabs.update(tab.id, { autoDiscardable: false }).catch(() => {});
+
   const currentUrl = tab.url || "";
 
   if (justCreated) {
@@ -260,6 +300,7 @@ async function handleRunTask(msg) {
     sendWs({ type: "TASK_PROGRESS", jobId: msg.jobId, phase: "preparing_tab" });
     const tabId = await getOrPrepareDedicatedTab(msg.conversationUrl);
     activeJobs.set(msg.jobId, tabId);
+    syncTaskTicker();
 
     const ack = await chrome.tabs.sendMessage(tabId, {
       type: "START_TASK",
@@ -271,10 +312,12 @@ async function handleRunTask(msg) {
       mode: msg.mode || "current",
       selectors: msg.selectors,
       timeoutMs: msg.timeoutMs || 900000,
+      stallTimeoutMs: msg.stallTimeoutMs || 120000,
     });
 
     if (!ack || !ack.accepted) {
       activeJobs.delete(msg.jobId);
+      syncTaskTicker();
       sendWs({
         type: "TASK_RESULT",
         jobId: msg.jobId,
@@ -283,6 +326,7 @@ async function handleRunTask(msg) {
     }
   } catch (err) {
     activeJobs.delete(msg.jobId);
+    syncTaskTicker();
     sendWs({
       type: "TASK_RESULT",
       jobId: msg.jobId,
@@ -295,6 +339,7 @@ async function handleCancelTask(msg) {
   const jobId = msg.jobId;
   let tabId = activeJobs.get(jobId);
   activeJobs.delete(jobId);
+  syncTaskTicker();
 
   if (!tabId) {
     const { dedicatedTabId } = await chrome.storage.session.get("dedicatedTabId");
@@ -367,6 +412,7 @@ async function extractMarkdownFromMainWorld(tabId) {
 
       const origWriteText = navigator.clipboard?.writeText?.bind(navigator.clipboard);
       const origWrite = navigator.clipboard?.write?.bind(navigator.clipboard);
+      const origExecCommand = document.execCommand?.bind(document);
 
       let resolveCaptured = null;
       const capturedPromise = new Promise((resolve) => {
@@ -379,6 +425,27 @@ async function extractMarkdownFromMainWorld(tabId) {
           fn(val);
         }
       };
+
+      const onCopy = (e) => {
+        try {
+          if (e.clipboardData && typeof e.clipboardData.setData === "function") {
+            const origSetData = e.clipboardData.setData.bind(e.clipboardData);
+            e.clipboardData.setData = (format, data) => {
+              if (format === "text/plain" && typeof data === "string" && data.trim()) {
+                finish(data);
+              }
+              return origSetData(format, data);
+            };
+          }
+          const selText = window.getSelection?.()?.toString();
+          if (selText && selText.trim()) {
+            setTimeout(() => finish(selText), 0);
+          }
+        } catch {
+          // 忽略剪贴板事件拦截异常
+        }
+      };
+      document.addEventListener("copy", onCopy, true);
 
       if (navigator.clipboard) {
         navigator.clipboard.writeText = async (text) => {
@@ -396,6 +463,19 @@ async function extractMarkdownFromMainWorld(tabId) {
         };
       }
 
+      if (origExecCommand) {
+        document.execCommand = (cmd, ...args) => {
+          if (String(cmd).toLowerCase() === "copy") {
+            const selText = window.getSelection?.()?.toString();
+            if (selText && selText.trim()) {
+              finish(selText);
+              return true;
+            }
+          }
+          return origExecCommand(cmd, ...args);
+        };
+      }
+
       const fallbackTimer = setTimeout(() => finish(null), 1500);
 
       try {
@@ -403,7 +483,9 @@ async function extractMarkdownFromMainWorld(tabId) {
         return await capturedPromise;
       } finally {
         clearTimeout(fallbackTimer);
+        document.removeEventListener("copy", onCopy, true);
         btn.removeAttribute("data-gb-copy-target");
+        if (origExecCommand) document.execCommand = origExecCommand;
         if (navigator.clipboard) {
           if (origWriteText) navigator.clipboard.writeText = origWriteText;
           if (origWrite) navigator.clipboard.write = origWrite;
@@ -418,6 +500,7 @@ chrome.tabs.onRemoved.addListener((removedTabId) => {
   for (const [jobId, tabId] of activeJobs.entries()) {
     if (tabId === removedTabId) {
       activeJobs.delete(jobId);
+      syncTaskTicker();
       sendWs({
         type: "TASK_RESULT",
         jobId,
@@ -441,6 +524,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.type === "TASK_RESULT" && msg.jobId) {
     activeJobs.delete(msg.jobId);
+    syncTaskTicker();
     sendWs({
       type: "TASK_RESULT",
       jobId: msg.jobId,

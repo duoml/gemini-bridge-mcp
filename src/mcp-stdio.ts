@@ -6,7 +6,18 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { bundlePaths, collectGitDiff } from "./bundler.js";
-import { BRIDGE_VERSION, getOrCreateToken, loadConfig } from "./config.js";
+import { appendMcpLog, BRIDGE_VERSION, getOrCreateToken, loadConfig } from "./config.js";
+import { buildDirectOutputInstruction, OutputTarget } from "./output-writer.js";
+
+process.on("uncaughtException", (err) => {
+  appendMcpLog(`uncaughtException: ${err instanceof Error ? err.stack || err.message : String(err)}`);
+});
+
+process.on("unhandledRejection", (reason) => {
+  appendMcpLog(
+    `unhandledRejection: ${reason instanceof Error ? reason.stack || reason.message : String(reason)}`
+  );
+});
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const config = loadConfig();
@@ -85,13 +96,27 @@ async function getHubHealth(): Promise<Record<string, unknown> | null> {
   }
 }
 
+function compareSemver(a: string, b: string): number {
+  const pa = a.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const pb = b.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const va = pa[i] || 0;
+    const vb = pb[i] || 0;
+    if (va !== vb) return va > vb ? 1 : -1;
+  }
+  return 0;
+}
+
 async function ensureHubRunning(): Promise<void> {
   const health = await getHubHealth();
   if (health) {
-    // 若 Hub 版本与当前 MCP 版本不一致且处于空闲态，尝试平滑重启至新版本
-    const hubVer = typeof health.version === "string" ? health.version : "legacy";
+    // 仅当运行中的 Hub 严格旧于当前 MCP 版本且处于空闲态时才平滑升级；
+    // 绝不让旧长驻 MCP 进程杀掉更新版本的 Hub（否则每次调用都会踢掉 Chrome 扩展连接）
+    const hubVer = typeof health.version === "string" ? health.version : "0.0.0";
     const isIdle = !health.currentRunningJobId && Number(health.queueLength || 0) === 0;
-    if (hubVer !== BRIDGE_VERSION && isIdle) {
+    const hubIsOlder = hubVer === "legacy" || compareSemver(hubVer, BRIDGE_VERSION) < 0;
+    if (hubIsOlder && isIdle) {
       try {
         const stopRes = await hubRequest("POST", "/shutdown", {}, 2000);
         if (stopRes.status === 200) {
@@ -139,14 +164,17 @@ function formatJobOutput(data: Record<string, unknown>, extraNote?: string): str
       data.elapsedSeconds !== undefined ? `[elapsed: ${data.elapsedSeconds}s]` : "",
       data.conversationUrl ? `[conversation_url: ${data.conversationUrl}]` : "",
       bundleSummary,
+      typeof data.savedSummary === "string" ? data.savedSummary : "",
     ]
       .filter(Boolean)
       .join("\n");
     return header ? `${header}\n\n${String(data.markdown || "")}` : String(data.markdown || "");
   }
   if (status === "queued" || status === "running") {
+    const staleSec = Number(data.progressStaleSeconds || 0);
+    const staleNote = staleSec >= 25 ? `, progress_stale: ${staleSec}s` : "";
     return [
-      `任务仍在 Gemini 网页端执行（status: ${status}, phase: ${data.phase || "unknown"}, elapsed: ${data.elapsedSeconds ?? 0}s${data.activeMode ? `, mode: ${data.activeMode}` : ""}）。`,
+      `任务仍在 Gemini 网页端执行（status: ${status}, phase: ${data.phase || "unknown"}, elapsed: ${data.elapsedSeconds ?? 0}s${staleNote}${data.activeMode ? `, mode: ${data.activeMode}` : ""}）。`,
       ...(bundleSummary ? [bundleSummary] : []),
       `请继续调用 gemini_poll(job_id="${data.jobId}", wait_seconds=${DEFAULT_WAIT_SECONDS}) 获取结果，或调用 gemini_cancel(job_id="${data.jobId}") 中止任务。`,
     ].join("\n");
@@ -184,26 +212,103 @@ server.tool(
       .max(1800)
       .default(900)
       .describe("网页端任务总超时上限（秒），默认 900 秒（15 分钟），最长 1800 秒"),
+    allow_truncated: z
+      .boolean()
+      .default(false)
+      .describe("当附件触发 512KB 上限截断/跳过时是否仍继续发送；默认 false 直接快速失败并列出被跳过文件，避免发残缺包"),
+    save_to: z
+      .string()
+      .optional()
+      .describe("可选：单文件直出落盘绝对路径。启用后自动附加单文件代码协议，由本地 MCP 直接把网页端生成的代码写入该文件并仅返回简短回执，避免主会话复读和转抄代码"),
+    save_dir: z
+      .string()
+      .optional()
+      .describe("可选：多文件直出落盘根目录绝对路径。启用后自动附加 === FILE: rel/path === 多文件协议，由本地 MCP 安全校验路径后直接写入该目录并仅返回简短回执"),
   },
-  async ({ prompt, files, mode, conversation_url, wait_seconds, timeout_seconds }) => {
+  async ({
+    prompt,
+    files,
+    mode,
+    conversation_url,
+    wait_seconds,
+    timeout_seconds,
+    allow_truncated,
+    save_to,
+    save_dir,
+  }) => {
+    if (save_to && save_dir) {
+      return {
+        content: [{ type: "text", text: "INVALID_ARGS: save_to 与 save_dir 互斥，请只传其中一个。" }],
+      };
+    }
+
+    let outputTarget: OutputTarget | undefined;
+    if (save_to) {
+      if (!path.isAbsolute(save_to)) {
+        return {
+          content: [{ type: "text", text: `INVALID_ARGS: save_to 必须是绝对路径（当前值：${save_to}）。` }],
+        };
+      }
+      outputTarget = { kind: "file", filePath: path.resolve(save_to) };
+    } else if (save_dir) {
+      if (!path.isAbsolute(save_dir)) {
+        return {
+          content: [{ type: "text", text: `INVALID_ARGS: save_dir 必须是绝对路径（当前值：${save_dir}）。` }],
+        };
+      }
+      outputTarget = { kind: "dir", dirPath: path.resolve(save_dir) };
+    }
+
     await ensureHubRunning();
 
     let bundleText: string | undefined;
     let bundleNote: string | undefined;
+    let bundleBytes = 0;
     if (files && files.length > 0) {
       const bundled = bundlePaths(files);
-      bundleText = bundled.bundleText;
-      bundleNote = `[bundled: ${bundled.includedFiles.length} files (${Math.round(bundled.totalBytes / 1024)}KB), skipped: ${bundled.skippedFiles.length}${bundled.truncated ? ", truncated" : ""}]`;
+      bundleBytes = bundled.totalBytes;
+      const skippedPreview =
+        bundled.skippedFiles.length > 0
+          ? ` [${bundled.skippedFiles.slice(0, 5).join("; ")}${bundled.skippedFiles.length > 5 ? `; ...+${bundled.skippedFiles.length - 5}` : ""}]`
+          : "";
+      bundleNote = `[bundled: ${bundled.includedFiles.length} files (${Math.round(bundled.totalBytes / 1024)}KB), skipped: ${bundled.skippedFiles.length}${skippedPreview}${bundled.truncated ? ", truncated" : ""}]`;
+
+      if (bundled.truncated && !allow_truncated) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: [
+                `BUNDLE_TRUNCATED: 附件打包触发 512KB 上限，已阻止发送残缺上下文。`,
+                bundleNote,
+                `已纳入文件（${bundled.includedFiles.length}）：${bundled.includedFiles.join(", ") || "无"}`,
+                `被跳过文件（${bundled.skippedFiles.length}）：${bundled.skippedFiles.join("; ")}`,
+                `建议：将 files 按主题拆分为每批 100–150KB 在同一 conversation_url 下分批发送；若确需发送残缺包，请显式传入 allow_truncated=true。`,
+              ].join("\n"),
+            },
+          ],
+        };
+      }
+
+      if (bundled.includedFiles.length > 0) {
+        bundleText = bundled.bundleText;
+      }
     }
+
+    const finalPrompt = outputTarget
+      ? `${prompt.trimEnd()}\n${buildDirectOutputInstruction(outputTarget)}`
+      : prompt;
 
     const res = await hubRequest(
       "POST",
       "/jobs",
       {
-        prompt,
+        prompt: finalPrompt,
         bundleName: "context-bundle.md",
         bundleText,
         bundleSummary: bundleNote,
+        bundleBytes,
+        outputTarget,
         mode,
         conversationUrl: conversation_url,
         waitSeconds: wait_seconds,
@@ -262,8 +367,12 @@ server.tool(
     if (extra_files && extra_files.length > 0) {
       const extra = bundlePaths(extra_files, 300 * 1024);
       bundleText += extra.bundleText;
+      const skippedPreview =
+        extra.skippedFiles.length > 0
+          ? ` [${extra.skippedFiles.slice(0, 5).join("; ")}${extra.skippedFiles.length > 5 ? `; ...+${extra.skippedFiles.length - 5}` : ""}]`
+          : "";
       summaryParts.push(
-        `extra: ${extra.includedFiles.length} files, skipped: ${extra.skippedFiles.length}${extra.truncated ? ", truncated" : ""}`
+        `extra: ${extra.includedFiles.length} files, skipped: ${extra.skippedFiles.length}${skippedPreview}${extra.truncated ? ", truncated" : ""}`
       );
     }
 
@@ -277,6 +386,7 @@ server.tool(
         bundleName: "git-diff-review.md",
         bundleText,
         bundleSummary: bundleNote,
+        bundleBytes: Buffer.byteLength(bundleText, "utf8"),
         mode,
         conversationUrl: conversation_url,
         waitSeconds: wait_seconds,

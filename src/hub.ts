@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import { WebSocketServer, WebSocket, RawData } from "ws";
 import {
+  appendMetricsRecord,
   BRIDGE_VERSION,
   getOrCreateToken,
   loadConfig,
@@ -9,6 +10,7 @@ import {
   ModelMode,
   saveConfig,
 } from "./config.js";
+import { materializeOutput, OutputTarget } from "./output-writer.js";
 
 const DEFAULT_WAIT_SECONDS = 150;
 const MAX_WAIT_SECONDS = 600;
@@ -18,6 +20,8 @@ interface JobRequest {
   bundleName?: string;
   bundleText?: string;
   bundleSummary?: string;
+  bundleBytes?: number;
+  outputTarget?: OutputTarget;
   conversationUrl?: string;
   mode?: ModelMode;
   waitSeconds?: number;
@@ -41,17 +45,26 @@ interface JobRecord {
   activeMode?: string;
   phase?: string;
   prompt: string;
+  promptChars: number;
   bundleName?: string;
   bundleText?: string;
   bundleSummary?: string;
+  bundleBytes: number;
+  outputTarget?: OutputTarget;
+  savedSummary?: string;
+  savedFilesCount: number;
+  savedBytes: number;
+  rawResponseChars: number;
   conversationUrl?: string;
   timeoutMs: number;
   markdown?: string;
   error?: string;
   createdAt: number;
   startedAt?: number;
+  lastProgressAt?: number;
   finishedAt?: number;
   updatedAt: number;
+  metricsLogged?: boolean;
   waiters: Array<() => void>;
 }
 
@@ -63,6 +76,7 @@ const hubStartedAt = Date.now();
 
 let extSocket: WebSocket | null = null;
 let connectedExtensionId: string | null = null;
+let connectedExtensionVersion: string | null = null;
 let processingQueue = false;
 let currentRunningJobId: string | null = null;
 let lastWebFinishAt = 0;
@@ -121,6 +135,33 @@ function releaseJobPayloadMemory(job: JobRecord): void {
   job.prompt = "";
 }
 
+function recordJobMetricsOnce(job: JobRecord): void {
+  if (job.metricsLogged) return;
+  job.metricsLogged = true;
+  const endTs = job.finishedAt || Date.now();
+  const elapsedSeconds = job.startedAt ? Math.max(0, Math.round((endTs - job.startedAt) / 1000)) : 0;
+  const totalSeconds = Math.max(0, Math.round((endTs - job.createdAt) / 1000));
+  appendMetricsRecord({
+    ts: new Date(endTs).toISOString(),
+    version: BRIDGE_VERSION,
+    jobId: job.id,
+    status: job.status,
+    requestedMode: job.requestedMode,
+    activeMode: job.activeMode || null,
+    phase: job.phase || null,
+    elapsedSeconds,
+    totalSeconds,
+    promptChars: job.promptChars,
+    bundleBytes: job.bundleBytes,
+    rawResponseChars: job.rawResponseChars,
+    responseChars: job.markdown ? job.markdown.length : 0,
+    savedFilesCount: job.savedFilesCount,
+    savedBytes: job.savedBytes,
+    error: job.error || null,
+    conversationUrl: job.conversationUrl || null,
+  });
+}
+
 function waitForJob(job: JobRecord, waitSeconds: number): Promise<void> {
   if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
     return Promise.resolve();
@@ -140,7 +181,12 @@ function waitForJob(job: JobRecord, waitSeconds: number): Promise<void> {
 }
 
 function serializeJob(job: JobRecord) {
-  const endTs = job.finishedAt || Date.now();
+  const now = Date.now();
+  const endTs = job.finishedAt || now;
+  const progressStaleSeconds =
+    job.status === "running" && job.lastProgressAt
+      ? Math.max(0, Math.floor((now - job.lastProgressAt) / 1000))
+      : 0;
   return {
     jobId: job.id,
     status: job.status,
@@ -148,7 +194,9 @@ function serializeJob(job: JobRecord) {
     activeMode: job.activeMode,
     phase: job.phase,
     elapsedSeconds: job.startedAt ? Math.floor((endTs - job.startedAt) / 1000) : 0,
+    progressStaleSeconds,
     bundleSummary: job.bundleSummary,
+    savedSummary: job.savedSummary,
     markdown: job.markdown,
     conversationUrl: job.conversationUrl,
     error: job.error,
@@ -192,6 +240,7 @@ async function dispatchToExtension(
 
     pendingWsTasks.set(job.id, { resolve, reject, timer });
 
+    const freshCfg = loadConfig();
     extSocket.send(
       JSON.stringify({
         type: "RUN_TASK",
@@ -203,6 +252,7 @@ async function dispatchToExtension(
         mode: job.requestedMode,
         selectors: loadSelectors(),
         timeoutMs: job.timeoutMs,
+        stallTimeoutMs: freshCfg.streamStallTimeoutMs,
       })
     );
   });
@@ -238,6 +288,7 @@ async function cancelRunningJob(job: JobRecord): Promise<CancelAck> {
   job.error = "CANCELLED_BY_USER";
   job.finishedAt = Date.now();
   releaseJobPayloadMemory(job);
+  recordJobMetricsOnce(job);
   notifyWaiters(job);
 
   // 先等扩展点击网页停止按钮并清理页面状态，再释放队列锁
@@ -269,6 +320,7 @@ async function handleCancelRequest(body: CancelRequest) {
         qJob.error = "CANCELLED_BY_USER";
         qJob.finishedAt = Date.now();
         releaseJobPayloadMemory(qJob);
+        recordJobMetricsOnce(qJob);
         notifyWaiters(qJob);
         cancelledJobIds.push(queuedId);
       }
@@ -289,6 +341,7 @@ async function handleCancelRequest(body: CancelRequest) {
       job.error = "CANCELLED_BY_USER";
       job.finishedAt = Date.now();
       releaseJobPayloadMemory(job);
+      recordJobMetricsOnce(job);
       notifyWaiters(job);
       cancelledJobIds.push(targetId);
     } else if (job.status === "running") {
@@ -326,8 +379,9 @@ async function processQueue(): Promise<void> {
       currentRunningJobId = job.id;
       job.status = "running";
       job.startedAt = Date.now();
+      job.lastProgressAt = job.startedAt;
       job.phase = "dispatching";
-      job.updatedAt = Date.now();
+      job.updatedAt = job.startedAt;
 
       const freshCfg = loadConfig();
       const elapsed = Date.now() - lastWebFinishAt;
@@ -345,12 +399,22 @@ async function processQueue(): Promise<void> {
         const res = await dispatchToExtension(job);
         lastWebFinishAt = Date.now();
         if (job.status === "running") {
-          job.markdown = res.markdown;
+          job.rawResponseChars = res.markdown.length;
+          if (job.outputTarget) {
+            const mat = materializeOutput(res.markdown, job.outputTarget);
+            job.markdown = mat.compactMarkdown;
+            job.savedSummary = mat.savedSummary;
+            job.savedFilesCount = mat.savedFiles.length;
+            job.savedBytes = mat.totalSavedBytes;
+          } else {
+            job.markdown = res.markdown;
+          }
           job.conversationUrl = res.conversationUrl || job.conversationUrl;
           job.activeMode = res.activeMode || job.activeMode;
           job.phase = "completed";
           job.status = "completed";
           job.finishedAt = Date.now();
+          recordJobMetricsOnce(job);
         }
       } catch (err) {
         lastWebFinishAt = Date.now();
@@ -359,6 +423,7 @@ async function processQueue(): Promise<void> {
           job.status = "failed";
           job.error = err instanceof Error ? err.message : String(err);
           job.finishedAt = Date.now();
+          recordJobMetricsOnce(job);
         }
       } finally {
         releaseJobPayloadMemory(job);
@@ -422,10 +487,12 @@ const server = http.createServer(async (req, res) => {
       startedAt: new Date(hubStartedAt).toISOString(),
       extensionConnected: Boolean(extSocket && extSocket.readyState === WebSocket.OPEN),
       connectedExtensionId,
+      extensionVersion: connectedExtensionVersion,
       allowedExtensionIdsCount: freshCfg.allowedExtensionIds.length,
       currentRunningJobId,
       queueLength: queue.length,
       defaultTaskTimeoutSeconds: Math.round(freshCfg.taskTimeoutMs / 1000),
+      streamStallTimeoutSeconds: Math.round(freshCfg.streamStallTimeoutMs / 1000),
       idleShutdownSeconds: Math.round((freshCfg.idleShutdownMs || 0) / 1000),
     });
     return;
@@ -493,9 +560,20 @@ const server = http.createServer(async (req, res) => {
         requestedMode: body.mode || "current",
         phase: "queued",
         prompt: body.prompt,
+        promptChars: body.prompt.length,
         bundleName: body.bundleName,
         bundleText: body.bundleText,
         bundleSummary: body.bundleSummary,
+        bundleBytes:
+          typeof body.bundleBytes === "number"
+            ? body.bundleBytes
+            : body.bundleText
+              ? Buffer.byteLength(body.bundleText, "utf8")
+              : 0,
+        outputTarget: body.outputTarget,
+        savedFilesCount: 0,
+        savedBytes: 0,
+        rawResponseChars: 0,
         conversationUrl: body.conversationUrl,
         timeoutMs: timeoutSec * 1000,
         createdAt: Date.now(),
@@ -574,6 +652,8 @@ wss.on("connection", (ws, req) => {
   extSocket = ws;
   const currentExtId = extractExtensionId(req.headers.origin);
   connectedExtensionId = currentExtId;
+  const wsUrl = new URL(req.url || "/", `http://127.0.0.1:${config.port}`);
+  connectedExtensionVersion = wsUrl.searchParams.get("extVersion") || "legacy";
 
   ws.on("message", (raw: RawData) => {
     try {
@@ -622,7 +702,8 @@ wss.on("connection", (ws, req) => {
         if (job && job.status === "running") {
           if (msg.phase) job.phase = msg.phase;
           if (msg.activeMode) job.activeMode = msg.activeMode;
-          job.updatedAt = Date.now();
+          job.lastProgressAt = Date.now();
+          job.updatedAt = job.lastProgressAt;
         }
         return;
       }
@@ -651,6 +732,7 @@ wss.on("connection", (ws, req) => {
     if (extSocket === ws) {
       extSocket = null;
       connectedExtensionId = null;
+      connectedExtensionVersion = null;
     }
     for (const [jobId, pending] of pendingWsTasks) {
       clearTimeout(pending.timer);
