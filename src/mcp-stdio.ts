@@ -17,6 +17,9 @@ const ModeSchema = z
   .default("current")
   .describe("网页端模型/模式：current（保持当前）、thinking（深度思考）、pro（Pro 模式）、fast（快速模式）");
 
+const DEFAULT_WAIT_SECONDS = 150;
+const MAX_WAIT_SECONDS = 600;
+
 interface HubResponse {
   status: number;
   data: Record<string, unknown>;
@@ -26,7 +29,7 @@ function hubRequest(
   method: "GET" | "POST",
   reqPath: string,
   body?: unknown,
-  timeoutMs = 75_000
+  timeoutMs = (DEFAULT_WAIT_SECONDS + 30) * 1000
 ): Promise<HubResponse> {
   return new Promise((resolve, reject) => {
     const payload = body !== undefined ? JSON.stringify(body) : undefined;
@@ -145,7 +148,7 @@ function formatJobOutput(data: Record<string, unknown>, extraNote?: string): str
     return [
       `任务仍在 Gemini 网页端执行（status: ${status}, phase: ${data.phase || "unknown"}, elapsed: ${data.elapsedSeconds ?? 0}s${data.activeMode ? `, mode: ${data.activeMode}` : ""}）。`,
       ...(bundleSummary ? [bundleSummary] : []),
-      `请继续调用 gemini_poll(job_id="${data.jobId}", wait_seconds=45) 获取结果，或调用 gemini_cancel(job_id="${data.jobId}") 中止任务。`,
+      `请继续调用 gemini_poll(job_id="${data.jobId}", wait_seconds=${DEFAULT_WAIT_SECONDS}) 获取结果，或调用 gemini_cancel(job_id="${data.jobId}") 中止任务。`,
     ].join("\n");
   }
   if (status === "cancelled") {
@@ -167,7 +170,13 @@ server.tool(
     files: z.array(z.string()).optional().describe("可选：由本地 MCP 自动打包上传的文件或目录绝对路径列表"),
     mode: ModeSchema,
     conversation_url: z.string().url().optional().describe("可选：续接上一次 Gemini 网页端对话线程的 URL"),
-    wait_seconds: z.number().int().min(5).max(60).default(45).describe("本次同步等待秒数，超时返回 job_id 供分段轮询"),
+    wait_seconds: z
+      .number()
+      .int()
+      .min(5)
+      .max(MAX_WAIT_SECONDS)
+      .default(DEFAULT_WAIT_SECONDS)
+      .describe("本次同步等待秒数（收到回复会立即返回），超时返回 job_id 供分段轮询"),
     timeout_seconds: z
       .number()
       .int()
@@ -187,16 +196,21 @@ server.tool(
       bundleNote = `[bundled: ${bundled.includedFiles.length} files (${Math.round(bundled.totalBytes / 1024)}KB), skipped: ${bundled.skippedFiles.length}${bundled.truncated ? ", truncated" : ""}]`;
     }
 
-    const res = await hubRequest("POST", "/jobs", {
-      prompt,
-      bundleName: "context-bundle.md",
-      bundleText,
-      bundleSummary: bundleNote,
-      mode,
-      conversationUrl: conversation_url,
-      waitSeconds: wait_seconds,
-      timeoutSeconds: timeout_seconds,
-    });
+    const res = await hubRequest(
+      "POST",
+      "/jobs",
+      {
+        prompt,
+        bundleName: "context-bundle.md",
+        bundleText,
+        bundleSummary: bundleNote,
+        mode,
+        conversationUrl: conversation_url,
+        waitSeconds: wait_seconds,
+        timeoutSeconds: timeout_seconds,
+      },
+      (wait_seconds + 30) * 1000
+    );
 
     return {
       content: [{ type: "text", text: formatJobOutput(res.data, bundleNote) }],
@@ -214,7 +228,13 @@ server.tool(
     extra_files: z.array(z.string()).optional().describe("可选：补充上下文文件或目录路径"),
     mode: ModeSchema,
     conversation_url: z.string().url().optional().describe("可选：复用已有方案讨论线程的 URL"),
-    wait_seconds: z.number().int().min(5).max(60).default(45).describe("本次同步等待秒数，超时返回 job_id 供分段轮询"),
+    wait_seconds: z
+      .number()
+      .int()
+      .min(5)
+      .max(MAX_WAIT_SECONDS)
+      .default(DEFAULT_WAIT_SECONDS)
+      .describe("本次同步等待秒数（收到回复会立即返回），超时返回 job_id 供分段轮询"),
     timeout_seconds: z.number().int().min(60).max(1800).default(900).describe("网页端总超时上限（秒），默认 900 秒"),
   },
   async ({
@@ -249,16 +269,21 @@ server.tool(
 
     const bundleNote = `[bundled: ${summaryParts.join("; ")}]`;
 
-    const res = await hubRequest("POST", "/jobs", {
-      prompt: `请对附件中的 Git Diff 进行代码审查。\n审查要求：${focus}\n请按严重程度（高/中/低）给出具体文件位置、问题原因与修改建议。`,
-      bundleName: "git-diff-review.md",
-      bundleText,
-      bundleSummary: bundleNote,
-      mode,
-      conversationUrl: conversation_url,
-      waitSeconds: wait_seconds,
-      timeoutSeconds: timeout_seconds,
-    });
+    const res = await hubRequest(
+      "POST",
+      "/jobs",
+      {
+        prompt: `请对附件中的 Git Diff 进行代码审查。\n审查要求：${focus}\n请按严重程度（高/中/低）给出具体文件位置、问题原因与修改建议。`,
+        bundleName: "git-diff-review.md",
+        bundleText,
+        bundleSummary: bundleNote,
+        mode,
+        conversationUrl: conversation_url,
+        waitSeconds: wait_seconds,
+        timeoutSeconds: timeout_seconds,
+      },
+      (wait_seconds + 30) * 1000
+    );
 
     return {
       content: [{ type: "text", text: formatJobOutput(res.data, bundleNote) }],
@@ -271,11 +296,16 @@ server.tool(
   "轮询获取 Gemini 网页端长耗时深度思考任务的最新进度或最终结果。",
   {
     job_id: z.string().min(1).describe("gemini_ask 或 gemini_review 返回的 job_id"),
-    wait_seconds: z.number().int().min(1).max(60).default(45),
+    wait_seconds: z.number().int().min(1).max(MAX_WAIT_SECONDS).default(DEFAULT_WAIT_SECONDS),
   },
   async ({ job_id, wait_seconds }) => {
     await ensureHubRunning();
-    const res = await hubRequest("GET", `/jobs/${encodeURIComponent(job_id)}?wait=${wait_seconds}`);
+    const res = await hubRequest(
+      "GET",
+      `/jobs/${encodeURIComponent(job_id)}?wait=${wait_seconds}`,
+      undefined,
+      (wait_seconds + 30) * 1000
+    );
     return {
       content: [{ type: "text", text: formatJobOutput(res.data) }],
     };

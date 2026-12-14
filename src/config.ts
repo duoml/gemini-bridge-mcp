@@ -113,8 +113,8 @@ export const DEFAULT_SELECTORS: SelectorsConfig = {
   thinkingIndicator: [],
   modelKeywords: {
     thinking: ["Thinking", "深度思考", "推理", "Neon 高", "高思考"],
-    pro: ["Pro", "专业"],
-    fast: ["Fast", "Flash", "快速", "极速"],
+    pro: ["Pro", "专业", "Neon 中"],
+    fast: ["Fast", "Flash", "快速", "极速", "Neon 低"],
   },
   modelSubmenuKeywords: {
     thinking: ["高", "High", "深度", "Deep", "Max", "最大"],

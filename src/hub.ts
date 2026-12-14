@@ -10,6 +10,9 @@ import {
   saveConfig,
 } from "./config.js";
 
+const DEFAULT_WAIT_SECONDS = 150;
+const MAX_WAIT_SECONDS = 600;
+
 interface JobRequest {
   prompt: string;
   bundleName?: string;
@@ -517,7 +520,10 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      await waitForJob(job, Math.min(Math.max(body.waitSeconds ?? 45, 5), 60));
+      await waitForJob(
+        job,
+        Math.min(Math.max(body.waitSeconds ?? DEFAULT_WAIT_SECONDS, 5), MAX_WAIT_SECONDS)
+      );
       sendJson(res, 200, serializeJob(job));
     } catch (err) {
       sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
@@ -532,14 +538,16 @@ const server = http.createServer(async (req, res) => {
       sendJson(res, 404, { error: "Job not found" });
       return;
     }
-    const waitSec = Number(url.searchParams.get("wait") || "45");
-    await waitForJob(job, Math.min(Math.max(waitSec, 1), 60));
+    const waitSec = Number(url.searchParams.get("wait") || String(DEFAULT_WAIT_SECONDS));
+    await waitForJob(job, Math.min(Math.max(waitSec, 1), MAX_WAIT_SECONDS));
     sendJson(res, 200, serializeJob(job));
     return;
   }
 
   sendJson(res, 404, { error: "Not found" });
 });
+
+server.requestTimeout = 0;
 
 const wss = new WebSocketServer({ noServer: true });
 

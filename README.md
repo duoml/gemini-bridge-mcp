@@ -200,7 +200,7 @@ Windows：
 | `files` | 否 | 需要打包上传的本地文件或目录，填绝对路径 |
 | `mode` | 否 | 网页端的模式：`current`（默认，保持当前模式）、`thinking`（深度思考）、`pro`（Pro 模式）、`fast`（快速模式） |
 | `conversation_url` | 否 | 要续接的 Gemini 网页对话 URL |
-| `wait_seconds` | 否 | 本次同步等待的秒数，范围 5–60，默认 45。超时后转为异步任务 |
+| `wait_seconds` | 否 | 本次同步等待的秒数，范围 5–600，默认 150（收到回复立即返回）。超时后转为异步任务 |
 | `timeout_seconds` | 否 | 任务的总超时上限，范围 60–1800，默认 900 秒（15 分钟） |
 
 `thinking`、`pro` 和 `fast` 三种模式已内置默认选择器与关键词（兼容 Gemini 一级模型菜单及“思考等级”二级子菜单）；如果遇到账号 UI 差异，可通过 `~/.gemini-bridge/selectors.json` 热修。
@@ -215,7 +215,7 @@ Windows：
 | `extra_files` | 否 | 补充上下文的文件或目录 |
 | `mode` | 否 | 与 `gemini_ask` 相同 |
 | `conversation_url` | 否 | 要复用的讨论对话 URL |
-| `wait_seconds` | 否 | 本次同步等待的秒数，范围 5–60，默认 45。超时后转为异步任务 |
+| `wait_seconds` | 否 | 本次同步等待的秒数，范围 5–600，默认 150（收到回复立即返回）。超时后转为异步任务 |
 | `timeout_seconds` | 否 | 任务的总超时上限，范围 60–1800，默认 900 秒 |
 
 没有检测到 diff 时，`gemini_review` 会直接返回“未检测到 git diff 变更，无需审查”。单个 diff 超过 512 KB 时会自动按行安全截断，并在返回的 `[bundled: diff: ...]` 摘要中标注 `(truncated)`。
@@ -225,7 +225,7 @@ Windows：
 | 参数 | 必填 | 说明 |
 | --- | --- | --- |
 | `job_id` | 是 | `gemini_ask` 或 `gemini_review` 返回的任务 ID |
-| `wait_seconds` | 否 | 本次查询等待的秒数，范围 1–60，默认 45 |
+| `wait_seconds` | 否 | 本次查询等待的秒数，范围 1–600，默认 150（收到回复立即返回） |
 
 ### gemini_cancel
 
