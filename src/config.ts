@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export const BRIDGE_VERSION = "0.6.2";
+export const BRIDGE_VERSION = "0.6.3";
 export const BRIDGE_DIR = path.join(os.homedir(), ".gemini-bridge");
 export const CONFIG_PATH = path.join(BRIDGE_DIR, "config.json");
 export const AUTH_PATH = path.join(BRIDGE_DIR, "auth.json");
@@ -34,9 +34,11 @@ export interface SelectorsConfig {
   attachmentChip: string[];
   modelPickerButton: string[];
   modelOption: string[];
+  newChatButton: string[];
   thinkingIndicator: string[];
   modelKeywords: Record<Exclude<ModelMode, "current">, string[]>;
   modelSubmenuKeywords: Record<Exclude<ModelMode, "current">, string[]>;
+  modelFallbackKeywords: Record<Exclude<ModelMode, "current">, string[]>;
 }
 
 const DEFAULT_CONFIG: BridgeConfig = {
@@ -120,6 +122,27 @@ export const DEFAULT_SELECTORS: SelectorsConfig = {
     "[role='option']",
     "[role='radio']",
   ],
+  newChatButton: [
+    "a[data-test-id='new-chat-button']",
+    "button[data-test-id='new-chat-button']",
+    "[data-test-id='new-chat-button'] a",
+    "[data-test-id='new-chat-button'] button",
+    "[data-test-id='expanded-new-chat-button']",
+    "[data-test-id='new-chat-button']",
+    "button[aria-label*='New chat']",
+    "a[aria-label*='New chat']",
+    "button[aria-label*='发起新对话']",
+    "a[aria-label*='发起新对话']",
+    "button[aria-label*='新对话']",
+    "a[aria-label*='新对话']",
+    "button[aria-label*='发起新聊天']",
+    "a[aria-label*='发起新聊天']",
+    "button[aria-label*='新聊天']",
+    "a[aria-label*='新聊天']",
+    "button[aria-label*='新建对话']",
+    "a[aria-label*='新建对话']",
+    "side-nav-action-button a[href='/app']",
+  ],
   thinkingIndicator: [],
   modelKeywords: {
     thinking: ["Thinking", "深度思考", "推理", "Neon 高", "高思考"],
@@ -130,6 +153,11 @@ export const DEFAULT_SELECTORS: SelectorsConfig = {
     thinking: ["高", "High", "深度", "Deep", "Max", "最大"],
     pro: ["中", "Medium", "Balanced", "均衡", "标准", "Pro"],
     fast: ["低", "Low", "快速", "极速", "Fast", "最小", "Minimal", "关闭", "Off"],
+  },
+  modelFallbackKeywords: {
+    thinking: ["更深入的分析", "4 Neon", "Neon"],
+    pro: ["更深入的分析", "4 Neon", "代码和复杂工作", "4 Carbon"],
+    fast: ["日常帮助", "4 Hydrogen", "快速"],
   },
 };
 
@@ -160,7 +188,10 @@ export function loadConfig(): BridgeConfig {
   ensureBridgeDir();
   if (!fs.existsSync(CONFIG_PATH)) {
     fs.writeFileSync(CONFIG_PATH, JSON.stringify(DEFAULT_CONFIG, null, 2), "utf8");
-    return { ...DEFAULT_CONFIG };
+    return {
+      ...DEFAULT_CONFIG,
+      port: Number(process.env.GEMINI_BRIDGE_PORT || DEFAULT_CONFIG.port),
+    };
   }
   try {
     const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, "utf8")) as Partial<BridgeConfig>;
@@ -221,6 +252,7 @@ export function loadSelectors(): SelectorsConfig {
       ...DEFAULT_SELECTORS,
       modelKeywords: { ...DEFAULT_SELECTORS.modelKeywords },
       modelSubmenuKeywords: { ...DEFAULT_SELECTORS.modelSubmenuKeywords },
+      modelFallbackKeywords: { ...DEFAULT_SELECTORS.modelFallbackKeywords },
     };
   }
   try {
@@ -238,6 +270,7 @@ export function loadSelectors(): SelectorsConfig {
       attachmentChip: mergeUnique(raw.attachmentChip, DEFAULT_SELECTORS.attachmentChip),
       modelPickerButton: mergeUnique(raw.modelPickerButton, DEFAULT_SELECTORS.modelPickerButton),
       modelOption: mergeUnique(raw.modelOption, DEFAULT_SELECTORS.modelOption),
+      newChatButton: mergeUnique(raw.newChatButton, DEFAULT_SELECTORS.newChatButton),
       thinkingIndicator: mergeUnique(raw.thinkingIndicator, DEFAULT_SELECTORS.thinkingIndicator),
       modelKeywords: {
         thinking: mergeUnique(raw.modelKeywords?.thinking, DEFAULT_SELECTORS.modelKeywords.thinking),
@@ -255,12 +288,21 @@ export function loadSelectors(): SelectorsConfig {
           DEFAULT_SELECTORS.modelSubmenuKeywords.fast
         ),
       },
+      modelFallbackKeywords: {
+        thinking: mergeUnique(
+          raw.modelFallbackKeywords?.thinking,
+          DEFAULT_SELECTORS.modelFallbackKeywords.thinking
+        ),
+        pro: mergeUnique(raw.modelFallbackKeywords?.pro, DEFAULT_SELECTORS.modelFallbackKeywords.pro),
+        fast: mergeUnique(raw.modelFallbackKeywords?.fast, DEFAULT_SELECTORS.modelFallbackKeywords.fast),
+      },
     };
   } catch {
     return {
       ...DEFAULT_SELECTORS,
       modelKeywords: { ...DEFAULT_SELECTORS.modelKeywords },
       modelSubmenuKeywords: { ...DEFAULT_SELECTORS.modelSubmenuKeywords },
+      modelFallbackKeywords: { ...DEFAULT_SELECTORS.modelFallbackKeywords },
     };
   }
 }

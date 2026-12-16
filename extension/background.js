@@ -277,6 +277,16 @@ async function connectHub() {
   };
 }
 
+function isGeminiHomeUrl(url) {
+  if (!url || !url.startsWith("https://gemini.google.com/")) return false;
+  try {
+    const parsed = new URL(url);
+    return parsed.pathname === "/app" || parsed.pathname === "/app/" || /^\/u\/\d+\/app\/?$/.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
 function probeTabReady(tabId, selectors) {
   return chrome.tabs
     .sendMessage(tabId, { type: "CHECK_READY", selectors })
@@ -284,8 +294,18 @@ function probeTabReady(tabId, selectors) {
       ready: Boolean(res && res.ready),
       docId: typeof res?.docId === "string" ? res.docId : null,
       href: typeof res?.href === "string" ? res.href : "",
+      readyState: typeof res?.readyState === "string" ? res.readyState : "",
+      isCleanHome: Boolean(res?.isCleanHome),
+      hasStopButton: Boolean(res?.hasStopButton),
     }))
-    .catch(() => ({ ready: false, docId: null, href: "" }));
+    .catch(() => ({
+      ready: false,
+      docId: null,
+      href: "",
+      readyState: "",
+      isCleanHome: false,
+      hasStopButton: false,
+    }));
 }
 
 async function navigateAndWaitComplete(
@@ -296,15 +316,38 @@ async function navigateAndWaitComplete(
   // 在导航/刷新前记录旧文档实例 ID，防止慢代理 TTFB > 5s 时早退探测误命中旧页面的 textbox
   const beforeProbe = await probeTabReady(tabId, selectors);
   const beforeDocId = beforeProbe.docId;
+  const expectCleanHome = isGeminiHomeUrl(expectedUrl);
+  const matchesTargetUrl = (href) =>
+    expectCleanHome ? isGeminiHomeUrl(href) : !expectedUrl || href === expectedUrl;
+  const isProbeSwitchReady = (res) => {
+    const docChanged = beforeDocId
+      ? Boolean(res.docId && res.docId !== beforeDocId)
+      : res.readyState === "complete";
+    const spaSwitched = Boolean(
+      !isReload && expectedUrl && matchesTargetUrl(res.href) && (!expectCleanHome || res.isCleanHome)
+    );
+    return docChanged || spaSwitched;
+  };
 
   return new Promise((resolve, reject) => {
     let settled = false;
     let sawLoading = false;
     let readyProbeInterval = null;
+    let completeCheckTimer = null;
+    let probeEpoch = 0;
+    let consecutiveReady = 0;
+    const clearCompleteCheck = () => {
+      if (completeCheckTimer) {
+        clearTimeout(completeCheckTimer);
+        completeCheckTimer = null;
+      }
+    };
     const cleanup = () => {
+      probeEpoch++;
       clearTimeout(timer);
       clearTimeout(spaFallbackTimer);
       clearTimeout(readyProbeStartTimer);
+      clearCompleteCheck();
       if (readyProbeInterval) clearInterval(readyProbeInterval);
       chrome.tabs.onUpdated.removeListener(onUpdated);
     };
@@ -322,51 +365,84 @@ async function navigateAndWaitComplete(
       reject(new Error("TAB_LOAD_TIMEOUT: Gemini 页面加载超时"));
     }, timeoutMs);
 
-    // 若目标 URL 与当前同源仅触发 SPA 切换未产生 loading 事件，3.5s 后检查若已 complete 则放行
+    // 仅在非重载且目标 URL 与当前同源仅触发 SPA 切换时，4s 后确认 DOM 就绪且 URL/干净首页已切换才放行
     const spaFallbackTimer = setTimeout(() => {
-      if (settled || sawLoading) return;
+      if (settled || sawLoading || isReload) return;
+      const epoch = probeEpoch;
       chrome.tabs.get(tabId, (tab) => {
-        if (chrome.runtime.lastError || settled || sawLoading) return;
+        if (chrome.runtime.lastError || settled || sawLoading || epoch !== probeEpoch) return;
         if (tab && tab.status === "complete") {
-          finishResolve();
+          void probeTabReady(tabId, selectors).then((res) => {
+            if (settled || sawLoading || epoch !== probeEpoch || !res.ready) return;
+            if (!matchesTargetUrl(res.href)) return;
+            if (expectCleanHome && !res.isCleanHome) return;
+            finishResolve();
+          });
         }
       });
-    }, 3500);
+    }, 4000);
 
     // 代理抖动时第三方非关键资源可能挂起导致 tab.status 迟迟不到 complete；
-    // 5s 起每 1.5s 探测一次页面 DOM 是否已切换为新文档且交互就绪（docId 变更或非 reload 下 URL 已切到目标页）
+    // 5.5s 起探测页面是否已切换为新文档且连续 2 拍就绪，避免 Angular 尚未水合就抢跑
     const readyProbeStartTimer = setTimeout(() => {
       if (settled) return;
       const probe = () => {
         if (settled) return;
+        const epoch = probeEpoch;
         chrome.tabs.get(tabId, (tab) => {
-          if (chrome.runtime.lastError || settled || !tab) return;
+          if (chrome.runtime.lastError || settled || epoch !== probeEpoch || !tab) return;
           if ((tab.url || "").includes("accounts.google.com")) {
             finishResolve();
             return;
           }
           void probeTabReady(tabId, selectors).then((res) => {
-            if (!res.ready) return;
-            const docChanged = Boolean(res.docId && res.docId !== beforeDocId);
-            const spaSwitched = Boolean(!isReload && expectedUrl && res.href === expectedUrl);
-            if (docChanged || spaSwitched) {
+            if (settled || epoch !== probeEpoch) return;
+            if (!res.ready || !isProbeSwitchReady(res)) {
+              consecutiveReady = 0;
+              return;
+            }
+            consecutiveReady++;
+            if (consecutiveReady >= 2) {
               finishResolve();
             }
           });
         });
       };
       probe();
-      readyProbeInterval = setInterval(probe, 1500);
-    }, 5000);
+      readyProbeInterval = setInterval(probe, 1200);
+    }, 5500);
 
     const onUpdated = (updatedTabId, info) => {
       if (updatedTabId !== tabId) return;
       if (info.status === "loading") {
         sawLoading = true;
+        consecutiveReady = 0;
+        probeEpoch++;
+        clearCompleteCheck();
         return;
       }
       if (info.status === "complete" && sawLoading) {
-        finishResolve();
+        // 等待 Angular 微任务与视图绑定落地并核验同 epoch 就绪状态，避免重定向或抢跑
+        const epoch = probeEpoch;
+        clearCompleteCheck();
+        const checkReady = (retryRemaining) => {
+          if (settled || epoch !== probeEpoch) return;
+          void probeTabReady(tabId, selectors).then((res) => {
+            if (settled || epoch !== probeEpoch) return;
+            if (res.ready && isProbeSwitchReady(res)) {
+              clearCompleteCheck();
+              completeCheckTimer = setTimeout(() => {
+                if (!settled && epoch === probeEpoch) finishResolve();
+              }, 300);
+              return;
+            }
+            if (retryRemaining > 0) {
+              clearCompleteCheck();
+              completeCheckTimer = setTimeout(() => checkReady(retryRemaining - 1), 600);
+            }
+          });
+        };
+        completeCheckTimer = setTimeout(() => checkReady(1), 400);
       }
     };
 
@@ -434,6 +510,12 @@ function waitForExistingTabComplete(tabId, { timeoutMs = 35000, selectors = null
     chrome.tabs.onUpdated.addListener(onUpdated);
     chrome.tabs.get(tabId, (tab) => {
       if (chrome.runtime.lastError || settled) return;
+      if (tab && (tab.discarded || tab.status === "unloaded")) {
+        settled = true;
+        cleanup();
+        reject(new Error("TAB_DISCARDED"));
+        return;
+      }
       if (tab && tab.status === "complete") {
         finishResolve();
       }
@@ -454,7 +536,7 @@ async function waitForContentScript(tabId, retries = 20) {
   throw new Error("CONTENT_SCRIPT_UNREACHABLE: 请确认专用标签页停留在 https://gemini.google.com 且已登录");
 }
 
-async function getOrPrepareDedicatedTab(conversationUrl, selectors = null) {
+async function getOrPrepareDedicatedTab(conversationUrl, selectors = null, onDiag = null) {
   const targetUrl = conversationUrl || GEMINI_HOME;
   const sessionData = await chrome.storage.session.get(["dedicatedTabId", "tabNeedsReset"]);
   const { dedicatedTabId, tabNeedsReset } = sessionData;
@@ -462,6 +544,7 @@ async function getOrPrepareDedicatedTab(conversationUrl, selectors = null) {
   let tab = null;
   let justCreated = false;
   let navigated = false;
+  let prepDiag = "unknown";
 
   if (dedicatedTabId) {
     try {
@@ -489,25 +572,72 @@ async function getOrPrepareDedicatedTab(conversationUrl, selectors = null) {
   const currentUrl = tab.url || "";
 
   if (justCreated) {
-    await waitForExistingTabComplete(tab.id, { selectors });
+    prepDiag = "created_tab";
+    onDiag?.(prepDiag);
+    try {
+      await waitForExistingTabComplete(tab.id, { selectors });
+    } catch (err) {
+      if (err instanceof Error && err.message === "TAB_DISCARDED") {
+        onDiag?.("created_tab_discarded_reload");
+        await navigateAndWaitComplete(tab.id, () => chrome.tabs.reload(tab.id), {
+          selectors,
+          isReload: true,
+          expectedUrl: targetUrl,
+        });
+      } else {
+        throw err;
+      }
+    }
   } else if (!conversationUrl) {
-    // 新对话任务强制重置到干净的 GEMINI_HOME，彻底避免残留生成/串台
-    navigated = true;
-    if (currentUrl === GEMINI_HOME) {
-      await navigateAndWaitComplete(tab.id, () => chrome.tabs.reload(tab.id), {
-        selectors,
-        isReload: true,
-        expectedUrl: GEMINI_HOME,
-      });
+    // 无故障标记且已在 Gemini 页面时，优先复用意图干净的 /app 或通过 SPA“新对话”切换，避免整页刷新引发冷加载失败
+    let handledViaSpa = false;
+    let spaAttemptNote = tabNeedsReset ? "tab_needs_reset" : "non_gemini_url";
+    if (!tabNeedsReset && currentUrl.startsWith("https://gemini.google.com/")) {
+      try {
+        await waitForExistingTabComplete(tab.id, { selectors, timeoutMs: 8000 });
+        const spaRes = await chrome.tabs.sendMessage(tab.id, {
+          type: "NEW_CHAT_SPA",
+          selectors,
+        });
+        if (spaRes && spaRes.ok) {
+          handledViaSpa = true;
+          spaAttemptNote = `ok:${spaRes.mode || "spa"}`;
+        } else {
+          spaAttemptNote = `miss:${spaRes?.reason || "unknown"}`;
+        }
+      } catch (err) {
+        handledViaSpa = false;
+        spaAttemptNote = `err:${err instanceof Error ? err.message.slice(0, 48) : String(err)}`;
+      }
+    }
+
+    if (!handledViaSpa) {
+      navigated = true;
+      if (isGeminiHomeUrl(currentUrl)) {
+        prepDiag = `reload_home(${spaAttemptNote})`;
+        onDiag?.(prepDiag);
+        await navigateAndWaitComplete(tab.id, () => chrome.tabs.reload(tab.id), {
+          selectors,
+          isReload: true,
+          expectedUrl: currentUrl || GEMINI_HOME,
+        });
+      } else {
+        prepDiag = `update_home(${spaAttemptNote})`;
+        onDiag?.(prepDiag);
+        await navigateAndWaitComplete(tab.id, () => chrome.tabs.update(tab.id, { url: GEMINI_HOME }), {
+          selectors,
+          isReload: false,
+          expectedUrl: GEMINI_HOME,
+        });
+      }
     } else {
-      await navigateAndWaitComplete(tab.id, () => chrome.tabs.update(tab.id, { url: GEMINI_HOME }), {
-        selectors,
-        isReload: false,
-        expectedUrl: GEMINI_HOME,
-      });
+      prepDiag = `spa(${spaAttemptNote})`;
+      onDiag?.(prepDiag);
     }
   } else if (currentUrl !== conversationUrl) {
     navigated = true;
+    prepDiag = "nav_conversation";
+    onDiag?.(prepDiag);
     await navigateAndWaitComplete(tab.id, () => chrome.tabs.update(tab.id, { url: conversationUrl }), {
       selectors,
       isReload: false,
@@ -515,13 +645,31 @@ async function getOrPrepareDedicatedTab(conversationUrl, selectors = null) {
     });
   } else if (tabNeedsReset) {
     navigated = true;
+    prepDiag = "reload_conversation_reset";
+    onDiag?.(prepDiag);
     await navigateAndWaitComplete(tab.id, () => chrome.tabs.reload(tab.id), {
       selectors,
       isReload: true,
       expectedUrl: conversationUrl,
     });
   } else {
-    await waitForExistingTabComplete(tab.id, { selectors });
+    prepDiag = "reuse_conversation";
+    onDiag?.(prepDiag);
+    try {
+      await waitForExistingTabComplete(tab.id, { selectors });
+    } catch (err) {
+      if (err instanceof Error && err.message === "TAB_DISCARDED") {
+        navigated = true;
+        onDiag?.("reuse_conversation_discarded_reload");
+        await navigateAndWaitComplete(tab.id, () => chrome.tabs.reload(tab.id), {
+          selectors,
+          isReload: true,
+          expectedUrl: conversationUrl,
+        });
+      } else {
+        throw err;
+      }
+    }
   }
 
   if (tabNeedsReset) {
@@ -534,13 +682,19 @@ async function getOrPrepareDedicatedTab(conversationUrl, selectors = null) {
   }
 
   await waitForContentScript(tab.id);
-  return { tabId: tab.id, navigated };
+  return { tabId: tab.id, navigated, prepDiag };
 }
 
 async function handleRunTask(msg) {
   try {
     sendWs({ type: "TASK_PROGRESS", jobId: msg.jobId, phase: "preparing_tab" });
-    const { tabId, navigated } = await getOrPrepareDedicatedTab(msg.conversationUrl, msg.selectors);
+    const { tabId, navigated } = await getOrPrepareDedicatedTab(
+      msg.conversationUrl,
+      msg.selectors,
+      (diag) => {
+        sendWs({ type: "TASK_PROGRESS", jobId: msg.jobId, phase: `preparing_tab[${diag}]` });
+      }
+    );
     activeJobs.set(msg.jobId, tabId);
     syncTaskTicker();
 
@@ -768,17 +922,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     syncTaskTicker();
     if (
       typeof msg.error === "string" &&
-      /^(SEND_FAILED|ATTACHMENT_UPLOAD_FAILED|ATTACHMENT_UPLOAD_TIMEOUT|STREAM_STALLED|NO_GENERATION_STARTED|EMPTY_RESPONSE_STALLED|GENERATION_TIMEOUT)/.test(
+      /^(SEND_FAILED|ATTACHMENT_UPLOAD_FAILED|ATTACHMENT_UPLOAD_TIMEOUT|STREAM_STALLED|NO_GENERATION_STARTED|GENERATION_TIMEOUT)/.test(
         msg.error
       )
     ) {
-      // 发送/上传/生成异常后标记下次自动重置标签页，防止后台晚到发出的回复与下一任务串台
+      // 发送/上传/流停滞异常后标记下次自动重置标签页；EMPTY_RESPONSE_STALLED 此时 stop=0 已停稳，交由 SPA 新对话处理避免连环重载
       chrome.storage.session.set({ tabNeedsReset: true }).catch(() => {});
     }
     sendWs({
       type: "TASK_RESULT",
       jobId: msg.jobId,
       markdown: msg.markdown,
+      partialMarkdown: msg.partialMarkdown,
       conversationUrl: msg.conversationUrl,
       activeMode: msg.activeMode,
       error: msg.error,

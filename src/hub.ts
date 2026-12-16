@@ -3,6 +3,7 @@ import http from "node:http";
 import { WebSocketServer, WebSocket, RawData } from "ws";
 import {
   appendMetricsRecord,
+  BRIDGE_DIR,
   BRIDGE_VERSION,
   getOrCreateToken,
   loadConfig,
@@ -10,10 +11,18 @@ import {
   ModelMode,
   saveConfig,
 } from "./config.js";
-import { materializeOutput, OutputTarget } from "./output-writer.js";
+import { materializeOutput, materializePartialOutput, OutputTarget } from "./output-writer.js";
 
-const DEFAULT_WAIT_SECONDS = 150;
+const DEFAULT_WAIT_SECONDS = 165;
 const MAX_WAIT_SECONDS = 600;
+
+class ExtensionTaskError extends Error {
+  partialMarkdown?: string;
+  constructor(message: string, partialMarkdown?: string) {
+    super(message);
+    this.partialMarkdown = partialMarkdown;
+  }
+}
 
 interface JobRequest {
   prompt: string;
@@ -68,6 +77,7 @@ interface JobRecord {
   finishedAt?: number;
   updatedAt: number;
   metricsLogged?: boolean;
+  prepDiag?: string;
   waiters: Array<() => void>;
 }
 
@@ -206,6 +216,7 @@ function recordJobMetricsOnce(job: JobRecord): void {
     requestedMode: job.requestedMode,
     activeMode: job.activeMode || null,
     phase: job.phase || null,
+    ...(job.prepDiag ? { prepDiag: job.prepDiag } : {}),
     elapsedSeconds,
     totalSeconds,
     phaseTimingsMs,
@@ -220,7 +231,7 @@ function recordJobMetricsOnce(job: JobRecord): void {
   });
 }
 
-function waitForJob(job: JobRecord, waitSeconds: number): Promise<void> {
+function waitForJob(job: JobRecord, waitSeconds: number, abortSignal?: AbortSignal): Promise<void> {
   if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
     return Promise.resolve();
   }
@@ -233,19 +244,27 @@ function waitForJob(job: JobRecord, waitSeconds: number): Promise<void> {
       settled = true;
       clearTimeout(primaryTimer);
       if (graceTimer) clearTimeout(graceTimer);
+      abortSignal?.removeEventListener("abort", cleanupAndResolve);
       const idx = job.waiters.indexOf(cleanupAndResolve);
       if (idx >= 0) job.waiters.splice(idx, 1);
       resolve();
     };
+    if (abortSignal) {
+      if (abortSignal.aborted) {
+        resolve();
+        return;
+      }
+      abortSignal.addEventListener("abort", cleanupAndResolve, { once: true });
+    }
     const primaryTimer = setTimeout(() => {
       if (settled) return;
-      // 仅对 >=30s 的常规长等待启用收尾宽限（避免 5s 短轮询被拖长）；<=165s 统一封顶 165s 远离 180s MCP 超时
+      // 仅对 >=30s 的常规长等待启用收尾宽限；<=170s 统一封顶 170s 远离 180s Antigravity MCP 硬超时
       if (baseWaitSec >= 30 && job.status === "running" && isNearCompletionPhase(job.phase)) {
         const freshCfg = loadConfig();
         const configuredGrace = Math.max(0, Math.min(freshCfg.finishingGraceSeconds ?? 15, 25));
         const maxAllowedGrace =
-          baseWaitSec <= 165
-            ? Math.max(0, 165 - baseWaitSec)
+          baseWaitSec <= 170
+            ? Math.max(0, 170 - baseWaitSec)
             : Math.max(0, MAX_WAIT_SECONDS - baseWaitSec);
         const graceSec = Math.min(configuredGrace, maxAllowedGrace);
         if (graceSec > 0) {
@@ -508,7 +527,20 @@ async function processQueue(): Promise<void> {
           const failTs = Date.now();
           job.phase = "failed";
           job.status = "failed";
-          job.error = err instanceof Error ? err.message : String(err);
+          let errMsg = err instanceof Error ? err.message : String(err);
+          const partialMd = err instanceof ExtensionTaskError ? err.partialMarkdown : undefined;
+          if (partialMd && partialMd.trim().length >= 200) {
+            job.rawResponseChars = partialMd.length;
+            try {
+              const savedPartial = materializePartialOutput(partialMd, job.id, job.outputTarget, BRIDGE_DIR);
+              if (savedPartial) {
+                errMsg += `\n已保留停滞前已生成的半截内容（${savedPartial.lines} 行，${(savedPartial.bytes / 1024).toFixed(1)}KB）至：${savedPartial.path}`;
+              }
+            } catch {
+              // 忽略半截落盘异常，保留原始错误
+            }
+          }
+          job.error = errMsg;
           job.finishedAt = failTs;
           recordJobMetricsOnce(job);
         }
@@ -687,13 +719,27 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
-      await waitForJob(
-        job,
-        Math.min(Math.max(body.waitSeconds ?? DEFAULT_WAIT_SECONDS, 5), MAX_WAIT_SECONDS)
-      );
-      sendJson(res, 200, serializeJob(job));
+      const ac = new AbortController();
+      const onClientClose = () => {
+        if (!res.writableEnded) ac.abort();
+      };
+      res.on("close", onClientClose);
+      try {
+        await waitForJob(
+          job,
+          Math.min(Math.max(body.waitSeconds ?? DEFAULT_WAIT_SECONDS, 5), MAX_WAIT_SECONDS),
+          ac.signal
+        );
+      } finally {
+        res.off("close", onClientClose);
+      }
+      if (!res.writableEnded) {
+        sendJson(res, 200, serializeJob(job));
+      }
     } catch (err) {
-      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      if (!res.writableEnded) {
+        sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+      }
     }
     return;
   }
@@ -706,8 +752,19 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     const waitSec = Number(url.searchParams.get("wait") || String(DEFAULT_WAIT_SECONDS));
-    await waitForJob(job, Math.min(Math.max(waitSec, 1), MAX_WAIT_SECONDS));
-    sendJson(res, 200, serializeJob(job));
+    const ac = new AbortController();
+    const onClientClose = () => {
+      if (!res.writableEnded) ac.abort();
+    };
+    res.on("close", onClientClose);
+    try {
+      await waitForJob(job, Math.min(Math.max(waitSec, 1), MAX_WAIT_SECONDS), ac.signal);
+    } finally {
+      res.off("close", onClientClose);
+    }
+    if (!res.writableEnded) {
+      sendJson(res, 200, serializeJob(job));
+    }
     return;
   }
 
@@ -752,6 +809,7 @@ wss.on("connection", (ws, req) => {
         phase?: string;
         activeMode?: string;
         markdown?: string;
+        partialMarkdown?: string;
         conversationUrl?: string;
         error?: string;
         stopClicked?: boolean;
@@ -790,7 +848,12 @@ wss.on("connection", (ws, req) => {
         const job = jobs.get(msg.jobId);
         if (job && job.status === "running") {
           const now = Date.now();
-          if (msg.phase) transitionJobPhase(job, msg.phase, now);
+          if (msg.phase) {
+            if (msg.phase.startsWith("preparing_tab[") && msg.phase.endsWith("]")) {
+              job.prepDiag = msg.phase.slice("preparing_tab[".length, -1);
+            }
+            transitionJobPhase(job, msg.phase, now);
+          }
           if (msg.activeMode) job.activeMode = msg.activeMode;
           job.lastProgressAt = now;
           job.updatedAt = now;
@@ -804,7 +867,7 @@ wss.on("connection", (ws, req) => {
         clearTimeout(pending.timer);
         pendingWsTasks.delete(msg.jobId);
         if (msg.error) {
-          pending.reject(new Error(msg.error));
+          pending.reject(new ExtensionTaskError(msg.error, msg.partialMarkdown));
         } else {
           pending.resolve({
             markdown: msg.markdown || "",

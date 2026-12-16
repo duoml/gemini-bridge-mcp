@@ -28,7 +28,7 @@ const ModeSchema = z
   .default("current")
   .describe("网页端模型/模式：current（保持当前）、thinking（深度思考）、pro（Pro 模式）、fast（快速模式）");
 
-const DEFAULT_WAIT_SECONDS = 150;
+const DEFAULT_WAIT_SECONDS = 165;
 const MAX_WAIT_SECONDS = 600;
 
 interface HubResponse {
@@ -40,9 +40,14 @@ function hubRequest(
   method: "GET" | "POST",
   reqPath: string,
   body?: unknown,
-  timeoutMs = (DEFAULT_WAIT_SECONDS + 30) * 1000
+  timeoutMs = (DEFAULT_WAIT_SECONDS + 30) * 1000,
+  signal?: AbortSignal
 ): Promise<HubResponse> {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("MCP_REQUEST_ABORTED"));
+      return;
+    }
     const payload = body !== undefined ? JSON.stringify(body) : undefined;
     const req = http.request(
       {
@@ -64,7 +69,12 @@ function hubRequest(
       (res) => {
         const chunks: Buffer[] = [];
         res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("error", (err) => {
+          signal?.removeEventListener("abort", onAbort);
+          reject(err);
+        });
         res.on("end", () => {
+          signal?.removeEventListener("abort", onAbort);
           const text = Buffer.concat(chunks).toString("utf8");
           try {
             resolve({
@@ -77,8 +87,16 @@ function hubRequest(
         });
       }
     );
-    req.on("timeout", () => req.destroy(new Error("HUB_REQUEST_TIMEOUT")));
-    req.on("error", reject);
+    const onAbort = () => req.destroy(new Error("MCP_REQUEST_ABORTED"));
+    signal?.addEventListener("abort", onAbort, { once: true });
+    req.on("timeout", () => {
+      signal?.removeEventListener("abort", onAbort);
+      req.destroy(new Error("HUB_REQUEST_TIMEOUT"));
+    });
+    req.on("error", (err) => {
+      signal?.removeEventListener("abort", onAbort);
+      reject(err);
+    });
     if (payload) req.write(payload);
     req.end();
   });
@@ -188,6 +206,8 @@ function formatJobOutput(data: Record<string, unknown>, extraNote?: string): str
   let hint = "";
   if (errText.startsWith("ATTACHMENT_UPLOAD_FAILED") || errText.startsWith("ATTACHMENT_UPLOAD_TIMEOUT")) {
     hint = "\n提示：扩展已自动清理残留并重试上传仍失败（常见于 Gemini ProcessFile 代理/网络瞬断），建议检查代理或将单批 files 拆小至 <=100KB 后重试。";
+  } else if (errText.startsWith("MODEL_QUOTA_EXHAUSTED")) {
+    hint = "\n提示：网页端当前模式的订阅配额已耗尽，请勿在重置时间前重复重试；可征求用户确认后改用 mode=\"pro\" / \"fast\" 或暂停等待重置。";
   } else if (errText.startsWith("TAB_LOAD_TIMEOUT")) {
     hint = "\n提示：页面加载超时且已标记下次自动重置标签页，可检查代理连通性后重试。";
   } else if (errText.startsWith("SEND_FAILED")) {
@@ -201,6 +221,15 @@ const server = new McpServer({
   version: BRIDGE_VERSION,
 });
 
+function validateSaveRawToTarget(save_raw_to?: string): { target?: OutputTarget; errorText?: string } {
+  if (!save_raw_to) return {};
+  if (!path.isAbsolute(save_raw_to)) {
+    return { errorText: `INVALID_ARGS: save_raw_to 必须是绝对路径（当前值：${save_raw_to}）。` };
+  }
+  return { target: { kind: "raw_file", filePath: path.resolve(save_raw_to) } };
+}
+
+// 注意：extra.signal 仅中止当前本地 HTTP 等待（防止客户端超时挂死），不会物理中止 Hub 后台任务；如需中止网页端生成请调用 gemini_cancel
 server.tool(
   "gemini_ask",
   "调用 Gemini 网页端进行深度思考、架构设计、多文件代码分析或长文档推理，支持自动切换 Thinking / Pro 模式与 5 分钟以上长思考等待。",
@@ -230,26 +259,35 @@ server.tool(
     save_to: z
       .string()
       .optional()
-      .describe("可选：单文件直出落盘绝对路径。启用后自动附加单文件代码协议，由本地 MCP 直接把网页端生成的代码写入该文件并仅返回简短回执，避免主会话复读和转抄代码"),
+      .describe("可选：单文件代码直出落盘绝对路径。启用后自动附加单文件代码协议，由本地 MCP 直接把网页端生成的代码写入该文件并仅返回简短回执，避免主会话复读和转抄代码"),
+    save_raw_to: z
+      .string()
+      .optional()
+      .describe("可选：长回答完整 Markdown 原文直出落盘绝对路径（适用于设计方案、逆向分析、长报告等非单代码块内容）。不强加代码块协议，直接把完整回复原文写入该文件并仅返回简短回执与摘要预览"),
     save_dir: z
       .string()
       .optional()
       .describe("可选：多文件直出落盘根目录绝对路径。启用后自动附加 === FILE: rel/path === 多文件协议，由本地 MCP 安全校验路径后直接写入该目录并仅返回简短回执"),
   },
-  async ({
-    prompt,
-    files,
-    mode,
-    conversation_url,
-    wait_seconds,
-    timeout_seconds,
-    allow_truncated,
-    save_to,
-    save_dir,
-  }) => {
-    if (save_to && save_dir) {
+  async (
+    {
+      prompt,
+      files,
+      mode,
+      conversation_url,
+      wait_seconds,
+      timeout_seconds,
+      allow_truncated,
+      save_to,
+      save_raw_to,
+      save_dir,
+    },
+    extra
+  ) => {
+    const targetCount = [save_to, save_raw_to, save_dir].filter(Boolean).length;
+    if (targetCount > 1) {
       return {
-        content: [{ type: "text", text: "INVALID_ARGS: save_to 与 save_dir 互斥，请只传其中一个。" }],
+        content: [{ type: "text", text: "INVALID_ARGS: save_to、save_raw_to 与 save_dir 互斥，请只传其中一个。" }],
       };
     }
 
@@ -261,6 +299,12 @@ server.tool(
         };
       }
       outputTarget = { kind: "file", filePath: path.resolve(save_to) };
+    } else if (save_raw_to) {
+      const checked = validateSaveRawToTarget(save_raw_to);
+      if (checked.errorText) {
+        return { content: [{ type: "text", text: checked.errorText }] };
+      }
+      outputTarget = checked.target;
     } else if (save_dir) {
       if (!path.isAbsolute(save_dir)) {
         return {
@@ -325,7 +369,8 @@ server.tool(
         waitSeconds: wait_seconds,
         timeoutSeconds: timeout_seconds,
       },
-      (wait_seconds + 30) * 1000
+      (wait_seconds + 30) * 1000,
+      extra.signal
     );
 
     return {
@@ -352,17 +397,31 @@ server.tool(
       .default(DEFAULT_WAIT_SECONDS)
       .describe("本次同步等待秒数（收到回复会立即返回），超时返回 job_id 供分段轮询"),
     timeout_seconds: z.number().int().min(60).max(1800).default(900).describe("网页端总超时上限（秒），默认 900 秒"),
+    save_raw_to: z
+      .string()
+      .optional()
+      .describe("可选：长篇代码审查报告完整 Markdown 原文直出落盘绝对路径，由本地 MCP 直接写入该文件并仅返回简短回执与摘要预览"),
   },
-  async ({
-    repo_path,
-    diff_range,
-    focus,
-    extra_files,
-    mode,
-    conversation_url,
-    wait_seconds,
-    timeout_seconds,
-  }) => {
+  async (
+    {
+      repo_path,
+      diff_range,
+      focus,
+      extra_files,
+      mode,
+      conversation_url,
+      wait_seconds,
+      timeout_seconds,
+      save_raw_to,
+    },
+    extra
+  ) => {
+    const rawCheck = validateSaveRawToTarget(save_raw_to);
+    if (rawCheck.errorText) {
+      return { content: [{ type: "text", text: rawCheck.errorText }] };
+    }
+    const outputTarget = rawCheck.target;
+
     await ensureHubRunning();
 
     const diffRes = collectGitDiff(repo_path, diff_range);
@@ -398,12 +457,14 @@ server.tool(
         bundleText,
         bundleSummary: bundleNote,
         bundleBytes: Buffer.byteLength(bundleText, "utf8"),
+        outputTarget,
         mode,
         conversationUrl: conversation_url,
         waitSeconds: wait_seconds,
         timeoutSeconds: timeout_seconds,
       },
-      (wait_seconds + 30) * 1000
+      (wait_seconds + 30) * 1000,
+      extra.signal
     );
 
     return {
@@ -419,13 +480,14 @@ server.tool(
     job_id: z.string().min(1).describe("gemini_ask 或 gemini_review 返回的 job_id"),
     wait_seconds: z.number().int().min(1).max(MAX_WAIT_SECONDS).default(DEFAULT_WAIT_SECONDS),
   },
-  async ({ job_id, wait_seconds }) => {
+  async ({ job_id, wait_seconds }, extra) => {
     await ensureHubRunning();
     const res = await hubRequest(
       "GET",
       `/jobs/${encodeURIComponent(job_id)}?wait=${wait_seconds}`,
       undefined,
-      (wait_seconds + 30) * 1000
+      (wait_seconds + 30) * 1000,
+      extra.signal
     );
     return {
       content: [{ type: "text", text: formatJobOutput(res.data) }],

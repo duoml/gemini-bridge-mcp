@@ -25,7 +25,7 @@ mcp-stdio.js ──HTTP──▶ 本地 Hub（127.0.0.1:19222，FIFO 串行队�
 
 - 调用工具时，MCP 进程会先检测本地 Hub，Hub 未运行则在后台自动拉起；若检测到 Hub 版本与当前 MCP 不一致且处于空闲态，会自动调用 `/shutdown` 平滑重启到新版本。Hub 是单实例，多个客户端共用同一个。
 - 任务在 Hub 中排队，按先后顺序逐个交给扩展处理。同一时间只有一个任务占用 Gemini 标签页。
-- 扩展复用或新建一个 Gemini 标签页（每次新对话都会强制重置到干净的 `/app` 页面，防止跨任务串台），把本地文件打包成 Markdown 上传，填入提示词并发送，等回复结束后通过对应回复容器内的 Copy 按钮取出原生 Markdown。
+- 扩展复用或新建一个 Gemini 标签页（每次新对话都会优先通过页面内 SPA “新对话”或零刷新复用干净 `/app` 状态，仅在异常兜底时强制重载，既防串台又避免冷加载失败），把本地文件打包成 Markdown 上传，填入提示词并发送，等回复结束后通过对应回复容器内的 Copy 按钮取出原生 Markdown。
 - 执行过程中，扩展会定期上报任务阶段（例如准备标签页、生成状态 `[resp=1/0, len=..., stop=1]`），`gemini_poll` 返回进度时带有当前阶段、已用时间和打包摘要。
 - 回复的开头会标注使用的模式、已用时间、对话 URL 和文件打包摘要（`[bundled: ...]`，跨 `gemini_poll` 轮询保留），其中对话 URL 可以作为 `conversation_url` 参数续接这段对话。
 - 同步等待超过 `wait_seconds` 时，工具会先返回 `job_id`，之后用 `gemini_poll` 获取结果。
@@ -216,8 +216,11 @@ Windows：
 | `files` | 否 | 需要打包上传的本地文件或目录，填绝对路径 |
 | `mode` | 否 | 网页端的模式：`current`（默认，保持当前模式）、`thinking`（深度思考）、`pro`（Pro 模式）、`fast`（快速模式） |
 | `conversation_url` | 否 | 要续接的 Gemini 网页对话 URL |
-| `wait_seconds` | 否 | 本次同步等待的秒数，范围 5–600，默认 150（收到回复立即返回）。超时后转为异步任务 |
+| `wait_seconds` | 否 | 本次同步等待的秒数，范围 5–600，默认 165（收到回复立即返回）。超时后转为异步任务 |
 | `timeout_seconds` | 否 | 任务的总超时上限，范围 60–1800，默认 900 秒（15 分钟） |
+| `save_to` | 否 | 单文件代码直出落盘绝对路径（强制单代码块协议，直接写入目标源码文件并仅返回回执） |
+| `save_raw_to` | 否 | 长回答完整 Markdown 原文直出落盘绝对路径（不加代码块约束，直接把完整分析/报告写入该文件并仅返回回执与预览） |
+| `save_dir` | 否 | 多文件代码直出落盘根目录绝对路径（附加 `=== FILE: ... ===` 协议，校验路径后批量落盘） |
 
 `thinking`、`pro` 和 `fast` 三种模式已内置默认选择器与关键词（兼容 Gemini 一级模型菜单及“思考等级”二级子菜单）；如果遇到账号 UI 差异，可通过 `~/.gemini-bridge/selectors.json` 热修。
 
@@ -231,8 +234,9 @@ Windows：
 | `extra_files` | 否 | 补充上下文的文件或目录 |
 | `mode` | 否 | 与 `gemini_ask` 相同 |
 | `conversation_url` | 否 | 要复用的讨论对话 URL |
-| `wait_seconds` | 否 | 本次同步等待的秒数，范围 5–600，默认 150（收到回复立即返回）。超时后转为异步任务 |
+| `wait_seconds` | 否 | 本次同步等待的秒数，范围 5–600，默认 165（收到回复立即返回）。超时后转为异步任务 |
 | `timeout_seconds` | 否 | 任务的总超时上限，范围 60–1800，默认 900 秒 |
+| `save_raw_to` | 否 | 长篇代码审查报告完整 Markdown 原文直出落盘绝对路径（仅返回简短回执与摘要预览） |
 
 没有检测到 diff 时，`gemini_review` 会直接返回“未检测到 git diff 变更，无需审查”。单个 diff 超过 512 KB 时会自动按行安全截断，并在返回的 `[bundled: diff: ...]` 摘要中标注 `(truncated)`。
 
@@ -241,7 +245,7 @@ Windows：
 | 参数 | 必填 | 说明 |
 | --- | --- | --- |
 | `job_id` | 是 | `gemini_ask` 或 `gemini_review` 返回的任务 ID |
-| `wait_seconds` | 否 | 本次查询等待的秒数，范围 1–600，默认 150（收到回复立即返回） |
+| `wait_seconds` | 否 | 本次查询等待的秒数，范围 1–600，默认 165（收到回复立即返回） |
 
 ### gemini_cancel
 
@@ -343,6 +347,7 @@ Windows：
 | `LOGIN_REQUIRED` | 专用标签页跳转到了 Google 登录页 | 在 Chrome 中登录 Google 账号后重试 |
 | `CONTENT_SCRIPT_UNREACHABLE` | 无法与 Gemini 页面通信 | 确认专用标签页停留在 `https://gemini.google.com` |
 | `SELECTOR_MISS_TEXTBOX` | 找不到输入框 | 可能是未登录或网页改版，检查 `selectors.json` |
+| `MODEL_QUOTA_EXHAUSTED` | 网页端对应模型订阅配额已用尽 | 菜单中已出现配额重置时间；请勿重复重试，等重置后继续或征求用户确认切换其他 `mode` |
 | `MODEL_OPTION_NOT_FOUND` | 切换菜单中未命中目标模式关键词 | 查看报错中列出的菜单项文本，更新 `selectors.json` 的 `modelKeywords` / `modelSubmenuKeywords`，或先用 `mode="current"` |
 | `SEND_FAILED` | 点击发送后未检测到消息发出 | 检查报错中的 `boxLen` / `sendBtn` / `backdrop` 诊断信息，通常是菜单遮罩未关或输入框未聚焦 |
 | `WEB_TIMEOUT`、`GENERATION_TIMEOUT` | 网页端在超时上限内没有返回结果 | 调大 `timeout_seconds` 后重试 |

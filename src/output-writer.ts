@@ -3,6 +3,7 @@ import path from "node:path";
 
 export type OutputTarget =
   | { kind: "file"; filePath: string }
+  | { kind: "raw_file"; filePath: string }
   | { kind: "dir"; dirPath: string };
 
 export interface SavedFileInfo {
@@ -44,6 +45,33 @@ function isSensitiveTargetPath(resolvedPath: string): boolean {
   if (parts.some((p) => p.toLowerCase() === ".git")) return true;
   const base = path.basename(resolvedPath);
   return SENSITIVE_BASENAME_RE.some((re) => re.test(base));
+}
+
+function validateFileWriteTarget(resolvedPath: string, normalizedContent: string): MaterializeResult | null {
+  if (isSensitiveTargetPath(resolvedPath)) {
+    return {
+      savedFiles: [],
+      skippedNotes: [`拒绝写入敏感路径：${resolvedPath}`],
+      savedSummary: `[saved: 0 files (blocked sensitive path)]`,
+      compactMarkdown: `DIRECT_WRITE_BLOCKED: 拒绝写入敏感路径 ${resolvedPath}\n\n${normalizedContent}`,
+      totalSavedBytes: 0,
+    };
+  }
+  try {
+    if (fs.existsSync(resolvedPath) && fs.statSync(resolvedPath).isDirectory()) {
+      const reason = `目标路径是已存在的目录，请提供文件路径（当前值：${resolvedPath}）`;
+      return {
+        savedFiles: [],
+        skippedNotes: [reason],
+        savedSummary: `[saved: 0 files (target_is_directory)]`,
+        compactMarkdown: `INVALID_TARGET: ${reason}`,
+        totalSavedBytes: 0,
+      };
+    }
+  } catch {
+    // 路径探测异常时交由实际写入阶段处理
+  }
+  return null;
 }
 
 function countLines(text: string): number {
@@ -165,6 +193,9 @@ export function stripDuplicatedDirPrefix(
 }
 
 export function buildDirectOutputInstruction(target: OutputTarget): string {
+  if (target.kind === "raw_file") {
+    return "";
+  }
   if (target.kind === "file") {
     const ext = path.extname(target.filePath).replace(/^\./, "");
     const baseName = path.basename(target.filePath);
@@ -195,23 +226,87 @@ export function buildDirectOutputInstruction(target: OutputTarget): string {
   ].join("\n");
 }
 
+function buildRawPreview(markdown: string, maxChars = 700): string {
+  const trimmed = markdown.trim();
+  if (!trimmed) return "";
+  if (trimmed.length <= maxChars) return trimmed;
+  return `${trimmed.slice(0, maxChars)}\n... [truncated; full ${trimmed.length} chars saved on disk]`;
+}
+
+export function materializePartialOutput(
+  partialMarkdown: string,
+  jobId: string,
+  target?: OutputTarget,
+  bridgeDir = ""
+): { path: string; bytes: number; lines: number } | null {
+  const normalized = (partialMarkdown || "").replace(/\r\n/g, "\n").trim();
+  if (!normalized) return null;
+
+  let candidatePath: string;
+  if (target?.kind === "file" || target?.kind === "raw_file") {
+    const resolved = path.resolve(target.filePath);
+    if (isSensitiveTargetPath(resolved)) return null;
+    candidatePath = `${resolved}.partial.md`;
+  } else if (target?.kind === "dir") {
+    const rootDir = path.resolve(target.dirPath);
+    candidatePath = path.join(rootDir, `.gemini-partial-${jobId.slice(0, 8)}.md`);
+  } else if (bridgeDir) {
+    candidatePath = path.join(bridgeDir, `partial-${jobId.slice(0, 8)}.md`);
+  } else {
+    return null;
+  }
+
+  if (isSensitiveTargetPath(path.resolve(candidatePath))) return null;
+  const info = writeTargetFile(path.resolve(candidatePath), path.basename(candidatePath), normalized);
+  return { path: info.path, bytes: info.bytes, lines: info.lines };
+}
+
 export function materializeOutput(markdown: string, target: OutputTarget): MaterializeResult {
   const normalized = (markdown || "").replace(/\r\n/g, "\n");
   const lines = normalized.split("\n");
   const savedFiles: SavedFileInfo[] = [];
   const skippedNotes: string[] = [];
 
-  if (target.kind === "file") {
+  if (target.kind === "raw_file") {
     const resolved = path.resolve(target.filePath);
-    if (isSensitiveTargetPath(resolved)) {
+    const blocked = validateFileWriteTarget(resolved, normalized);
+    if (blocked) return blocked;
+
+    if (!normalized.trim()) {
+      const reason = "网页端返回空回复，已跳过写入目标文件";
       return {
         savedFiles: [],
-        skippedNotes: [`拒绝写入敏感路径：${resolved}`],
-        savedSummary: `[saved: 0 files (blocked sensitive path)]`,
-        compactMarkdown: `DIRECT_WRITE_BLOCKED: 拒绝写入敏感路径 ${resolved}\n\n${normalized}`,
+        skippedNotes: [reason],
+        savedSummary: `[saved: 0 files (empty_response)]`,
+        compactMarkdown: `WARNING: ${reason}`,
         totalSavedBytes: 0,
       };
     }
+
+    const info = writeTargetFile(resolved, path.basename(resolved), normalized);
+    savedFiles.push(info);
+    const kb = (info.bytes / 1024).toFixed(1);
+    const savedSummary = `[saved: 1 raw file -> ${info.path} (${info.lines} lines, ${kb}KB, ${info.action})]`;
+    const preview = buildRawPreview(normalized);
+    const bodyParts = [
+      `已由 MCP 将完整 Markdown 原文直接落盘（未全量回传主会话）：`,
+      `- \`${info.path}\`（${info.lines} 行，${kb}KB，${info.action}）`,
+      ...(preview ? ["", "### 内容摘要预览", preview] : []),
+    ];
+
+    return {
+      savedFiles,
+      skippedNotes,
+      savedSummary,
+      compactMarkdown: bodyParts.join("\n"),
+      totalSavedBytes: info.bytes,
+    };
+  }
+
+  if (target.kind === "file") {
+    const resolved = path.resolve(target.filePath);
+    const blocked = validateFileWriteTarget(resolved, normalized);
+    if (blocked) return blocked;
 
     const blocks = parseAllFenceBlocks(lines);
     const closedBlocks = blocks.filter((b) => b.closed && b.content.trim().length > 0);

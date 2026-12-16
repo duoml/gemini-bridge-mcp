@@ -340,7 +340,28 @@ async function closeOverlayMenu(task = null) {
   }
 }
 
-async function switchModelMode(targetMode, selectors, task) {
+const QUOTA_EXHAUSTED_RE =
+  /用量限额重置|限额重置时间|usage\s*limit\s*reset|limit\s*resets|quota\s*(?:exceeded|exhausted|reached)/i;
+
+async function openPickerAndCollectOptions(pickerBtn, selectors, task) {
+  await closeOverlayMenu(task);
+  const baselineOptions = new Set(collectVisibleMenuOptions(selectors));
+  pickerBtn.click();
+
+  let visibleOptions = [];
+  for (let i = 0; i < 12; i++) {
+    await cancellableSleep(200, task);
+    assertNotAborted(task);
+    const newlyOpened = collectVisibleMenuOptions(selectors).filter((el) => !baselineOptions.has(el));
+    if (newlyOpened.length > 0) {
+      visibleOptions = newlyOpened;
+      break;
+    }
+  }
+  return { baselineOptions, visibleOptions };
+}
+
+async function switchModelMode(targetMode, selectors, task, allowFollowUpSubmenu = true) {
   assertNotAborted(task);
   let pickerBtn = findVisiblePickerButton(selectors);
   let currentLabel = pickerBtn
@@ -353,7 +374,8 @@ async function switchModelMode(targetMode, selectors, task) {
 
   const keywords = selectors.modelKeywords?.[targetMode];
   const submenuKeywords = selectors.modelSubmenuKeywords?.[targetMode] || [];
-  if ((!keywords || keywords.length === 0) && submenuKeywords.length === 0) {
+  const fallbackKeywords = selectors.modelFallbackKeywords?.[targetMode] || [];
+  if ((!keywords || keywords.length === 0) && submenuKeywords.length === 0 && fallbackKeywords.length === 0) {
     throw new Error(`UNKNOWN_MODE_KEYWORDS: selectors.json 中未配置 mode="${targetMode}" 的匹配关键词`);
   }
 
@@ -380,20 +402,19 @@ async function switchModelMode(targetMode, selectors, task) {
     return currentLabel;
   }
 
-  // 仅通过安全遮罩/Escape 清理残留弹层，绝不反向误点 pickerBtn
-  await closeOverlayMenu(task);
-  const baselineOptions = new Set(collectVisibleMenuOptions(selectors));
+  let { baselineOptions, visibleOptions } = await openPickerAndCollectOptions(pickerBtn, selectors, task);
 
-  pickerBtn.click();
-
-  let visibleOptions = [];
-  for (let i = 0; i < 12; i++) {
-    await cancellableSleep(200, task);
+  // 刚切页或菜单动画尚未绑定时首击偶发不弹出，清理后等 400ms 重试一次
+  if (visibleOptions.length === 0) {
+    await closeOverlayMenu(task);
+    await cancellableSleep(400, task);
     assertNotAborted(task);
-    const newlyOpened = collectVisibleMenuOptions(selectors).filter((el) => !baselineOptions.has(el));
-    if (newlyOpened.length > 0) {
-      visibleOptions = newlyOpened;
-      break;
+    const retryBtn = findVisiblePickerButton(selectors);
+    if (retryBtn) {
+      pickerBtn = retryBtn;
+      const retryOpen = await openPickerAndCollectOptions(pickerBtn, selectors, task);
+      baselineOptions = retryOpen.baselineOptions;
+      visibleOptions = retryOpen.visibleOptions;
     }
   }
 
@@ -458,8 +479,30 @@ async function switchModelMode(targetMode, selectors, task) {
     }
   }
 
+  let matchedViaFallback = false;
+  // 3. 仅在无“思考等级”子菜单时先尝试匹配 Gemini 4 顶层兜底档位（如 4 Carbon / 4 Hydrogen / 4 Neon），避免高思考限额文案内阻断降级模式
+  if (!matched && !submenuTrigger && fallbackKeywords.length > 0) {
+    matched = findBestMatchingOption(leafOptions, fallbackKeywords, {
+      allowFullTextFallback: true,
+    });
+    if (matched) matchedViaFallback = true;
+  }
+
+  // 4. 若仍未找到且目标模式相关菜单项（或思考主项）明确提示配额耗尽，归类为 MODEL_QUOTA_EXHAUSTED 阻止盲目重试
+  const quotaHitForTarget = topDiscovered.some(
+    (t) =>
+      QUOTA_EXHAUSTED_RE.test(t) &&
+      (matchesKeywords(t, keywords) || matchesKeywords(t, fallbackKeywords) || targetMode === "thinking")
+  );
+  if (!matched && quotaHitForTarget) {
+    await closeOverlayMenu(task);
+    throw new Error(
+      `MODEL_QUOTA_EXHAUSTED: 网页端 mode="${targetMode}" 配额已用尽。当前菜单可见项: [${topDiscovered.join(" | ")}]`
+    );
+  }
+
   if (!matched) {
-    await closeOverlayMenu();
+    await closeOverlayMenu(task);
     const subNote = subDiscovered.length > 0 ? `；子菜单可见项: [${subDiscovered.join(" | ")}]` : "";
     throw new Error(
       `MODEL_OPTION_NOT_FOUND: 未找到匹配 mode="${targetMode}"（关键词: ${(keywords || []).join("/")}）的可用选项。当前菜单可见项: [${topDiscovered.join(" | ")}]${subNote}`
@@ -498,6 +541,25 @@ async function switchModelMode(targetMode, selectors, task) {
 
   const updatedBtn = findVisiblePickerButton(selectors);
   const afterLabel = updatedBtn ? normalizeText(updatedBtn.innerText || "") : "";
+
+  // 若通过顶层 4 Neon 兜底切换后才展开了“思考等级”子菜单，再尝试一次确认切换到高/中档位
+  if (
+    matchedViaFallback &&
+    allowFollowUpSubmenu &&
+    afterLabel &&
+    !matchesKeywords(afterLabel, keywords)
+  ) {
+    await cancellableSleep(250, task);
+    try {
+      return await switchModelMode(targetMode, selectors, task, false);
+    } catch (err) {
+      if (task?.aborted || (err instanceof Error && err.message === "CANCELLED_BY_USER")) {
+        throw err;
+      }
+      return afterLabel;
+    }
+  }
+
   if (viaSubmenu && afterLabel && !afterLabel.toLowerCase().includes(chosenPrimary.toLowerCase())) {
     return `${afterLabel} (${chosenPrimary})`;
   }
@@ -1257,16 +1319,33 @@ async function clickSendAndVerify(textbox, selectors, beforeResponseCount, task,
 
   const beforeUserCount = queryFirstGroup(selectors.userQuery || []).length;
   assertNotAborted(task);
+  // 留出短暂事件循环窗口让 Angular 表单同步按钮点击处理器
+  await cancellableSleep(80, task);
+  assertNotAborted(task);
   triggerSend(textbox, selectors, { preferEnter: false });
 
   const verifyStart = Date.now();
   let nudgedTab = false;
+  let nudgedState = "none";
   let nudgedPrevTabId = null;
   let retriedPointerClick = false;
   let retriedEnter = false;
   let retriedLateClick = false;
   let checks = 0;
   const maxVerifyMs = hasAttachment ? 14000 : 10000;
+  const isSubmissionInFlight = (allowDisabledDebounce = false) => {
+    if (isMessageSent(textbox, selectors, beforeUserCount, beforeResponseCount)) return true;
+    const curBtn = findComposerSendButton(textbox, selectors);
+    const curRoot = findComposerRoot(textbox);
+    const curSpinner = queryFirst(
+      ["mat-progress-bar", "mat-spinner", "mat-progress-spinner", "[role='progressbar']", "[aria-busy='true']"],
+      curRoot
+    );
+    if (curSpinner && isVisible(curSpinner) && !isInsideChatHistory(curSpinner)) return true;
+    // 仅在首击后短窗（2.2s）内把 disabled 视作疑似提交中，避免按钮卡在 disabled 时屏蔽 4.5s/6.5s InputEvent 恢复重试
+    if (allowDisabledDebounce && curBtn && isDisabled(curBtn) && !hasAttachment) return true;
+    return false;
+  };
 
   try {
     while (Date.now() - verifyStart < maxVerifyMs || checks < 6) {
@@ -1276,38 +1355,58 @@ async function clickSendAndVerify(textbox, selectors, beforeResponseCount, task,
       }
 
       const elapsed = Date.now() - verifyStart;
-      // 若标签页在 Chrome 后台（inactive）导致 rAF/Angular 提交被节流挂起，先短切 active 冲刷首击，防止误报 SEND_FAILED 与重复双发
-      if (!nudgedTab && elapsed >= 1800) {
+      // 若标签页在 Chrome 后台导致 Angular 提交挂起，1s 未发出即短切 active 冲刷事件队列
+      if (!nudgedTab && elapsed >= 1000) {
         nudgedTab = true;
         const nudgeRes = await chrome.runtime.sendMessage({ type: "NUDGE_TAB_ACTIVE" }).catch(() => null);
         if (nudgeRes && nudgeRes.nudged) {
+          nudgedState = "yes";
           if (typeof nudgeRes.prevTabId === "number") {
             nudgedPrevTabId = nudgeRes.prevTabId;
           }
           const flushStart = Date.now();
-          while (Date.now() - flushStart < 1200) {
+          while (Date.now() - flushStart < 900) {
             assertNotAborted(task);
             if (isMessageSent(textbox, selectors, beforeUserCount, beforeResponseCount)) {
               return;
             }
-            await cancellableSleep(200, task);
+            await cancellableSleep(180, task);
           }
           if (isMessageSent(textbox, selectors, beforeUserCount, beforeResponseCount)) {
             return;
           }
+        } else {
+          nudgedState = nudgeRes?.ok ? "already_active" : "err";
         }
       }
 
       const postNudgeElapsed = Date.now() - verifyStart;
-      if (!retriedPointerClick && (postNudgeElapsed >= 3500 || checks === 4)) {
+      if (!retriedPointerClick && (postNudgeElapsed >= 2200 || checks === 4)) {
         retriedPointerClick = true;
-        triggerSend(textbox, selectors, { preferEnter: false, usePointerEvents: true });
-      } else if (!retriedEnter && (postNudgeElapsed >= 5500 || checks === 6)) {
+        if (!isSubmissionInFlight(true)) {
+          triggerSend(textbox, selectors, { preferEnter: false, usePointerEvents: true });
+        }
+      } else if (!retriedEnter && (postNudgeElapsed >= 4500 || checks === 6)) {
         retriedEnter = true;
-        triggerSend(textbox, selectors, { preferEnter: true });
-      } else if (hasAttachment && !retriedLateClick && postNudgeElapsed >= 7500) {
+        await closeOverlayMenu(task);
+        if (!isSubmissionInFlight(false)) {
+          triggerSend(textbox, selectors, { preferEnter: true });
+        }
+      } else if (!retriedLateClick && postNudgeElapsed >= 6500) {
         retriedLateClick = true;
-        triggerSend(textbox, selectors, { preferEnter: false, usePointerEvents: true });
+        await closeOverlayMenu(task);
+        if (!isSubmissionInFlight(false)) {
+          const freshBox = textbox && textbox.isConnected ? textbox : queryFirst(selectors.textbox);
+          if (freshBox && freshBox instanceof HTMLElement) {
+            freshBox.focus();
+            freshBox.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "" }));
+            await cancellableSleep(150, task);
+          }
+          assertNotAborted(task);
+          if (!isSubmissionInFlight(false)) {
+            triggerSend(freshBox || textbox, selectors, { preferEnter: false, usePointerEvents: true });
+          }
+        }
       }
 
       if (postNudgeElapsed >= maxVerifyMs && checks >= 6) break;
@@ -1331,14 +1430,40 @@ async function clickSendAndVerify(textbox, selectors, beforeResponseCount, task,
   const overlays = document.querySelectorAll(
     ".cdk-overlay-backdrop.cdk-overlay-backdrop-showing, .cdk-overlay-pane .mat-mdc-menu-panel, .cdk-overlay-pane [role='menu']"
   ).length;
+  const dialogs = document.querySelectorAll(
+    "[role='dialog'], mat-dialog-container, .cdk-overlay-pane > *"
+  ).length;
   const composerRoot = findComposerRoot(liveBox);
+  const rootTag =
+    composerRoot && composerRoot !== document && composerRoot.tagName
+      ? composerRoot.tagName.toLowerCase()
+      : "doc";
+  const sendFullCls = composerSend
+    ? `${typeof composerSend.className === "string" ? composerSend.className.trim().split(/\s+/).join(".") : ""}${composerSend.getAttribute("data-test-id") ? `@${composerSend.getAttribute("data-test-id")}` : ""}`
+    : "none";
+  let hitTag = "none";
+  if (composerSend && composerSend instanceof HTMLElement && typeof document.elementFromPoint === "function") {
+    try {
+      const rect = composerSend.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+        if (hit) {
+          const hitTestId = hit.getAttribute?.("data-test-id") || "";
+          hitTag = `${hit.tagName.toLowerCase()}${hitTestId ? `#${hitTestId}` : ""}${composerSend.contains(hit) ? "(in)" : "(OUT)"}`;
+        }
+      }
+    } catch {
+      hitTag = "err";
+    }
+  }
+  const vis = `${document.visibilityState}/${document.hasFocus?.() ? 1 : 0}`;
   const spinner = queryFirst(
     ["mat-progress-bar", "mat-spinner", "mat-progress-spinner", "[role='progressbar']", "[aria-busy='true']"],
     composerRoot
   );
   const hasSpinner = Boolean(spinner && isVisible(spinner) && !isInsideChatHistory(spinner));
   throw new Error(
-    `SEND_FAILED: 未检测到消息成功发出（boxLen=${boxLen}, sendBtn=${describeButton(composerSend)}, overlays=${overlays}, spinner=${hasSpinner ? 1 : 0}）`
+    `SEND_FAILED: 未检测到消息成功发出（boxLen=${boxLen}, sendBtn=${describeButton(composerSend)}, overlays=${overlays}, dlg=${dialogs}, spinner=${hasSpinner ? 1 : 0}, root=${rootTag}, cls=${sendFullCls}, hit=${hitTag}, vis=${vis}, nudge=${nudgedState}）`
   );
 }
 
@@ -1401,6 +1526,91 @@ function isThinkingActive(latestResponseEl, selectors) {
   return false;
 }
 
+const STREAM_PERF_STYLE_ID = "gb-stream-perf-style";
+
+function ensureStreamPerfStyle() {
+  if (document.getElementById(STREAM_PERF_STYLE_ID)) return;
+  const style = document.createElement("style");
+  style.id = STREAM_PERF_STYLE_ID;
+  style.textContent =
+    "[data-gb-perf-hidden='1'] { content-visibility: hidden !important; contain-intrinsic-size: auto 320px !important; }";
+  (document.head || document.documentElement)?.appendChild(style);
+}
+
+// 仅折叠旧对话轮次（index < beforeCount）的绘制开销，不影响最新一轮及输入框/停止按钮的几何检测
+function markHistoryPerfHidden(selectors, beforeCount) {
+  if (!beforeCount || beforeCount <= 0) return;
+  ensureStreamPerfStyle();
+  const resps = queryFirstGroup(selectors.responseContainer || []);
+  for (let idx = 0; idx < Math.min(beforeCount, resps.length); idx++) {
+    const el = resps[idx];
+    if (el instanceof HTMLElement) {
+      el.setAttribute("data-gb-perf-hidden", "1");
+    }
+  }
+  const queries = queryFirstGroup(selectors.userQuery || []);
+  for (let idx = 0; idx < Math.min(beforeCount, queries.length); idx++) {
+    const el = queries[idx];
+    if (el instanceof HTMLElement) {
+      el.setAttribute("data-gb-perf-hidden", "1");
+    }
+  }
+}
+
+// 仅在活跃流式生成阶段（stop=1 且已生成>=600字）跳过非思考正文容器的布局绘制；
+// 保持 model-response 外壳、model-thoughts、message-actions/copyButton 完全可见，停笔瞬间立刻恢复
+function setActiveStreamPerfHidden(latestResponseEl, hidden) {
+  if (!latestResponseEl) return;
+  const contents =
+    latestResponseEl.matches("message-content") && !latestResponseEl.closest("model-thoughts")
+      ? [latestResponseEl]
+      : Array.from(latestResponseEl.querySelectorAll("message-content")).filter(
+          (el) => !el.closest("model-thoughts") && !el.querySelector("copy-button")
+        );
+  if (hidden) {
+    ensureStreamPerfStyle();
+    for (const el of contents) {
+      if (el instanceof HTMLElement && el.getAttribute("data-gb-perf-hidden") !== "1") {
+        el.setAttribute("data-gb-perf-hidden", "1");
+        el.setAttribute("data-gb-perf-active", "1");
+      }
+    }
+  } else {
+    for (const el of contents) {
+      if (el instanceof HTMLElement && el.getAttribute("data-gb-perf-active") === "1") {
+        el.removeAttribute("data-gb-perf-hidden");
+        el.removeAttribute("data-gb-perf-active");
+      }
+    }
+  }
+}
+
+function cleanupAllStreamPerf() {
+  document.querySelectorAll("[data-gb-perf-hidden], [data-gb-perf-active]").forEach((el) => {
+    el.removeAttribute("data-gb-perf-hidden");
+    el.removeAttribute("data-gb-perf-active");
+  });
+  document.getElementById(STREAM_PERF_STYLE_ID)?.remove();
+}
+
+function collectVisiblePageErrorSnippet(latestResponseEl) {
+  const toasts = queryAll(TOAST_SELECTORS)
+    .filter((el) => isVisible(el))
+    .map((el) => normalizeText(el.innerText || el.textContent || ""))
+    .filter(Boolean);
+  if (toasts.length > 0) {
+    return toasts[0].slice(0, 140);
+  }
+  if (latestResponseEl) {
+    const errEl = latestResponseEl.querySelector("[class*='error'], [role='alert']");
+    if (errEl) {
+      const txt = normalizeText(errEl.innerText || errEl.textContent || "");
+      if (txt) return txt.slice(0, 140);
+    }
+  }
+  return "";
+}
+
 async function waitForGenerationComplete(
   jobId,
   beforeCount,
@@ -1422,6 +1632,7 @@ async function waitForGenerationComplete(
 
   const composerRoot = findComposerRoot(queryFirst(selectors.textbox));
   let lastStopVisible = false;
+  markHistoryPerfHidden(selectors, beforeCount);
 
   // 仅监听 DOM 节点增删（移除 characterData: true），避免 85KB 流式打字时 3.3Hz 高频唤醒与页面抢 CPU；
   // 仅在尚未开始、刚停笔（stop 消失）或距上次唤醒 >= 1000ms 时唤醒
@@ -1497,8 +1708,9 @@ async function waitForGenerationComplete(
       if (started && !stopVisible && !thinkingVisible && currentText.length === 0) {
         if (!emptyIdleSince) emptyIdleSince = now;
         if (now - emptyIdleSince >= EMPTY_IDLE_TIMEOUT_MS) {
+          const errSnippet = collectVisiblePageErrorSnippet(latest);
           throw new Error(
-            `EMPTY_RESPONSE_STALLED: 网页端未处于生成态且超过 ${Math.round(EMPTY_IDLE_TIMEOUT_MS / 1000)} 秒无正文输出（resp=${responses.length}/${beforeCount}, stop=0），可能被网页端静默中断或限流`
+            `EMPTY_RESPONSE_STALLED: 网页端未处于生成态且超过 ${Math.round(EMPTY_IDLE_TIMEOUT_MS / 1000)} 秒无正文输出（resp=${responses.length}/${beforeCount}, stop=0${errSnippet ? `, pageMsg="${errSnippet}"` : ""}），可能被网页端静默中断或限流`
           );
         }
       } else {
@@ -1513,10 +1725,27 @@ async function waitForGenerationComplete(
         stallTimeoutMs > 0 &&
         idleMs >= stallTimeoutMs
       ) {
+        setActiveStreamPerfHidden(latest, false);
+        cleanupAllStreamPerf();
         clickVisibleStopButton(selectors);
-        throw new Error(
+        let partialMarkdown = "";
+        try {
+          partialMarkdown = latest ? extractDomAsMarkdown(latest) || currentText : currentText;
+        } catch {
+          partialMarkdown = currentText;
+        }
+        const stallErr = new Error(
           `STREAM_STALLED: Gemini 网页端正文输出已停滞超过 ${Math.round(stallTimeoutMs / 1000)} 秒（resp=${responses.length}/${beforeCount}, len=${currentText.length}, stop=1），已主动停止释放队列`
         );
+        stallErr.partialMarkdown = partialMarkdown;
+        throw stallErr;
+      }
+
+      // 活跃流式期间且长度 >= 600 字符时屏蔽正在生成的正文区布局重绘；一旦 stop 消失立即无条件恢复
+      if (latest && stopVisible && currentText.length >= 600) {
+        setActiveStreamPerfHidden(latest, true);
+      } else if (latest && !stopVisible) {
+        setActiveStreamPerfHidden(latest, false);
       }
 
       const basePhase = !started
@@ -1535,6 +1764,7 @@ async function waitForGenerationComplete(
       }
 
       if (started && latest && !stopVisible && !thinkingVisible && currentText.length > 0) {
+        setActiveStreamPerfHidden(latest, false);
         const scope = latest.closest("model-response") || latest;
         const copyReady = Boolean(findScopedCopyButton(scope, selectors));
         // Gemini 底部 copyButton 仅在回答彻底定稿后渲染；命中时静默窗压缩至 800ms（无 copyButton 时保留 2500ms 兜底）
@@ -1553,6 +1783,7 @@ async function waitForGenerationComplete(
       `GENERATION_TIMEOUT: 等待 Gemini 深度思考完成超时（已超过 ${Math.round(timeoutMs / 1000)} 秒）`
     );
   } finally {
+    cleanupAllStreamPerf();
     observer?.disconnect();
   }
 }
@@ -1720,6 +1951,7 @@ function extractDomAsMarkdown(responseEl) {
 }
 
 async function extractMarkdown(latestResponseEl, selectors, task) {
+  cleanupAllStreamPerf();
   document.querySelectorAll("[data-gb-copy-target='1']").forEach((el) => {
     el.removeAttribute("data-gb-copy-target");
   });
@@ -1865,6 +2097,7 @@ async function executeTaskAsync(msg, task) {
       type: "TASK_RESULT",
       jobId,
       error: err instanceof Error ? err.message : String(err),
+      partialMarkdown: err && typeof err === "object" && typeof err.partialMarkdown === "string" ? err.partialMarkdown : undefined,
     });
   } finally {
     if (currentTask === task) {
@@ -1894,6 +2127,212 @@ async function handleCancelMessage(msg) {
   };
 }
 
+function isCleanHomeDom(selectors) {
+  try {
+    const parsed = new URL(window.location.href);
+    if (!/^\/(?:u\/\d+\/)?app\/?$/.test(parsed.pathname)) return false;
+  } catch {
+    return false;
+  }
+  const userCount = queryFirstGroup(selectors?.userQuery || []).length;
+  const respCount = queryFirstGroup(selectors?.responseContainer || []).length;
+  if (userCount > 0 || respCount > 0) return false;
+  if (findVisibleStopButton(selectors)) return false;
+  const chipSelectors = getMergedChipSelectors(selectors || {});
+  if (countVisibleComposerChips(document, chipSelectors) > 0) return false;
+  return true;
+}
+
+function clearTextboxDraft(textbox) {
+  if (!textbox || !textbox.isConnected) return true;
+  if (normalizeText(textbox.innerText || textbox.textContent || "") === "") return true;
+  textbox.focus();
+  try {
+    document.execCommand("selectAll", false);
+    document.execCommand("delete", false);
+  } catch {
+    // 忽略选区清空异常，继续回退 DOM 重置
+  }
+  if (normalizeText(textbox.innerText || textbox.textContent || "") !== "") {
+    textbox.innerHTML = "<p><br></p>";
+    textbox.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward", data: null }));
+    textbox.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  return normalizeText(textbox.innerText || textbox.textContent || "") === "";
+}
+
+function isExcludedNewChatCandidate(el) {
+  const testId = (el.getAttribute("data-test-id") || "").toLowerCase();
+  if (testId.includes("sparkle") || testId.includes("logo")) return true;
+  if (el.closest("[data-test-id='side-nav-sparkle-button'], [data-test-id*='logo']")) return true;
+  return false;
+}
+
+function isNewChatControlDisabled(el) {
+  if (!el) return true;
+  if (el.hasAttribute("disabled") || el.getAttribute("aria-disabled") === "true") return true;
+  const cls = typeof el.className === "string" ? el.className : "";
+  if (/\b(mat-mdc-button-disabled|mdc-button--disabled|mdc-list-item--disabled)\b/.test(cls)) return true;
+  if (el.getAttribute("aria-disabled") !== "false" && /\bdisabled\b/.test(cls)) return true;
+  try {
+    const style = getComputedStyle(el);
+    if (style.pointerEvents === "none") return true;
+  } catch {
+    // 忽略样式读取异常
+  }
+  return false;
+}
+
+function findVisibleNewChatButton(selectors) {
+  const newChatSelectors =
+    Array.isArray(selectors?.newChatButton) && selectors.newChatButton.length > 0
+      ? selectors.newChatButton.filter((sel) => sel !== "a[href='/app']")
+      : [
+          "a[data-test-id='new-chat-button']",
+          "button[data-test-id='new-chat-button']",
+          "[data-test-id='new-chat-button'] a",
+          "[data-test-id='new-chat-button'] button",
+          "[data-test-id='expanded-new-chat-button']",
+          "[data-test-id='new-chat-button']",
+          "button[aria-label*='New chat']",
+          "a[aria-label*='New chat']",
+          "button[aria-label*='发起新对话']",
+          "a[aria-label*='发起新对话']",
+          "button[aria-label*='新对话']",
+          "a[aria-label*='新对话']",
+          "button[aria-label*='发起新聊天']",
+          "a[aria-label*='发起新聊天']",
+          "button[aria-label*='新聊天']",
+          "a[aria-label*='新聊天']",
+          "button[aria-label*='新建对话']",
+          "a[aria-label*='新建对话']",
+          "side-nav-action-button a[href='/app']",
+        ];
+  const bySel = queryAll(newChatSelectors).find(
+    (el) =>
+      el instanceof HTMLElement &&
+      isVisible(el) &&
+      !isNewChatControlDisabled(el) &&
+      !isInsideChatHistory(el) &&
+      !isExcludedNewChatCandidate(el)
+  );
+  if (bySel) return bySel;
+
+  const textMatched = Array.from(
+    document.querySelectorAll("button, a, side-nav-action-button a, side-nav-action-button button")
+  ).find((el) => {
+    if (
+      !(el instanceof HTMLElement) ||
+      !isVisible(el) ||
+      isNewChatControlDisabled(el) ||
+      isInsideChatHistory(el) ||
+      isExcludedNewChatCandidate(el)
+    ) {
+      return false;
+    }
+    const txt = normalizeText(el.innerText || el.getAttribute("aria-label") || "");
+    return /^(发起新对话|发起新聊天|新对话|新聊天|新建对话|new chat)$/i.test(txt);
+  });
+  return textMatched || null;
+}
+
+async function handleNewChatSpa(selectors) {
+  cleanupAllStreamPerf();
+  if (findVisibleStopButton(selectors)) {
+    return { ok: false, reason: "stop_button_active" };
+  }
+  await closeOverlayMenu(null);
+
+  const ensureComposerClean = async () => {
+    const tb = queryFirst(selectors.textbox);
+    if (!tb || !isVisible(tb)) return false;
+    const composerRoot = findComposerRoot(tb);
+    const chipSelectors = getMergedChipSelectors(selectors);
+    if (countVisibleComposerChips(composerRoot, chipSelectors) > 0) {
+      await clearComposerAttachments(composerRoot, selectors, 0, null);
+    }
+    const textCleared = clearTextboxDraft(tb);
+    return textCleared && countVisibleComposerChips(composerRoot, chipSelectors) === 0;
+  };
+
+  if (isCleanHomeDom(selectors) && findVisiblePickerButton(selectors)) {
+    const cleaned = await ensureComposerClean();
+    if (cleaned) {
+      return { ok: true, mode: "already_clean_home" };
+    }
+  }
+
+  let btn = findVisibleNewChatButton(selectors);
+  if (!btn) {
+    // 窄窗口/折叠侧边栏下先尝试展开左侧菜单一次再查找“新对话”按钮
+    const menuToggle = queryAll([
+      "button[data-test-id='side-nav-menu-button']",
+      "button[aria-label*='主菜单']",
+      "button[aria-label*='Main menu']",
+      "button[aria-label*='菜单']",
+      "button[aria-label*='Menu']",
+    ]).find((el) => el instanceof HTMLElement && isVisible(el) && !isDisabled(el) && !isInsideChatHistory(el));
+    if (menuToggle) {
+      menuToggle.click();
+      // 侧边栏展开动画期间元素可能短暂带 pointer-events: none 或 opacity: 0，短轮询最多 1.5s 等待按钮就绪
+      for (let i = 0; i < 10; i++) {
+        await plainSleep(150);
+        btn = findVisibleNewChatButton(selectors);
+        if (btn) break;
+      }
+    }
+  }
+  if (!btn) {
+    const selMatched = new Set(
+      queryAll(
+        Array.isArray(selectors?.newChatButton) && selectors.newChatButton.length > 0
+          ? selectors.newChatButton.filter((sel) => sel !== "a[href='/app']")
+          : []
+      )
+    );
+    const hints = Array.from(document.querySelectorAll("button[aria-label], a[aria-label], [data-test-id]"))
+      .filter((el) => el instanceof HTMLElement && isVisible(el) && !isInsideChatHistory(el))
+      .slice(0, 8)
+      .map((el) => {
+        const name = el.getAttribute("data-test-id") || el.getAttribute("aria-label") || "";
+        if (!/new[-_\s]?chat|发起新对话|新对话|新聊天|新建对话/i.test(name)) {
+          return `${el.tagName.toLowerCase()}:${name}`;
+        }
+        const cls = typeof el.className === "string" ? el.className.trim().split(/\s+/).join(".") : "";
+        return `${el.tagName.toLowerCase()}:${name}[q=${selMatched.has(el) ? 1 : 0},d=${isNewChatControlDisabled(el) ? 1 : 0},e=${isExcludedNewChatCandidate(el) ? 1 : 0},cls=${cls}]`;
+      })
+      .join(",");
+    return { ok: false, reason: `new_chat_button_not_found(${hints})` };
+  }
+
+  const clickedLabel = normalizeText(btn.getAttribute("data-test-id") || btn.getAttribute("aria-label") || btn.innerText || btn.tagName);
+  btn.click();
+
+  const waitStart = Date.now();
+  while (Date.now() - waitStart < 4500) {
+    await plainSleep(150);
+    if (isCleanHomeDom(selectors) && findVisiblePickerButton(selectors)) {
+      const tb = queryFirst(selectors.textbox);
+      if (tb && isVisible(tb)) {
+        await plainSleep(300);
+        if (isCleanHomeDom(selectors)) {
+          await ensureComposerClean();
+          return { ok: true, mode: "spa_new_chat" };
+        }
+      }
+    }
+  }
+  const u = queryFirstGroup(selectors?.userQuery || []).length;
+  const r = queryFirstGroup(selectors?.responseContainer || []).length;
+  const p = findVisiblePickerButton(selectors) ? 1 : 0;
+  const tb = queryFirst(selectors.textbox);
+  const t = tb && isVisible(tb) ? 1 : 0;
+  return {
+    ok: false,
+    reason: `spa_switch_timeout(clicked=${clickedLabel},path=${window.location.pathname},u=${u},r=${r},p=${p},t=${t})`,
+  };
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "PING") {
     sendResponse({ ok: true });
@@ -1910,13 +2349,24 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     const textboxReady = Boolean(el && isVisible(el));
     const hasPickerSelectors = Array.isArray(msg.selectors?.modelPickerButton) && msg.selectors.modelPickerButton.length > 0;
     const pickerReady = !hasPickerSelectors || Boolean(findVisiblePickerButton(msg.selectors));
+    const docComplete = document.readyState === "complete";
     sendResponse({
       ok: true,
-      ready: textboxReady && pickerReady,
+      ready: docComplete && textboxReady && pickerReady,
       docId: DOC_INSTANCE_ID,
       href: window.location.href,
+      readyState: document.readyState,
+      isCleanHome: isCleanHomeDom(msg.selectors || {}),
+      hasStopButton: Boolean(findVisibleStopButton(msg.selectors || {})),
     });
     return false;
+  }
+
+  if (msg.type === "NEW_CHAT_SPA") {
+    handleNewChatSpa(msg.selectors || {})
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, reason: err instanceof Error ? err.message : String(err) }));
+    return true;
   }
 
   if (msg.type === "TASK_TICK") {
