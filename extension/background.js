@@ -1,10 +1,29 @@
 const DEFAULT_HUB_WS = "ws://127.0.0.1:19222/ws";
 const GEMINI_HOME = "https://gemini.google.com/app";
+const DEFAULT_PROXY_HOST = "127.0.0.1";
+const PROXY_TYPES = ["http", "https", "socks4", "socks5"];
+// 仅 Gemini 网页及其运行所需的 Google 登录、静态资源与接口域名走代理，其余流量由 PAC 设为 DIRECT。
+const GEMINI_PROXY_HOSTS = [
+  "gemini.google.com",
+  "accounts.google.com",
+  "accounts.youtube.com",
+  "apis.google.com",
+  "clients6.google.com",
+  "ogs.google.com",
+  "www.google.com",
+  "content-push.googleapis.com",
+  ".googleapis.com",
+  ".gstatic.com",
+  ".googleusercontent.com",
+  ".ggpht.com",
+];
 
 let ws = null;
 let pingTimer = null;
 let reconnectTimer = null;
 let connectionState = "disconnected";
+let proxyState = { applied: false, error: "" };
+let proxyApplyChain = Promise.resolve();
 
 const activeJobs = new Map();
 let taskTickTimer = null;
@@ -36,6 +55,134 @@ async function getSettings() {
     hubWsUrl: res.hubWsUrl || DEFAULT_HUB_WS,
     token: (res.token || "").trim(),
   };
+}
+
+async function getProxySettings() {
+  const res = await chrome.storage.local.get(["proxyEnabled", "proxyType", "proxyHost", "proxyPort"]);
+  return {
+    enabled: Boolean(res.proxyEnabled),
+    type: PROXY_TYPES.includes(res.proxyType) ? res.proxyType : "http",
+    host:
+      typeof res.proxyHost === "string" && res.proxyHost.trim() ? res.proxyHost.trim() : DEFAULT_PROXY_HOST,
+    port: res.proxyPort === undefined || res.proxyPort === null ? "" : String(res.proxyPort).trim(),
+  };
+}
+
+function validateProxyConfig(config) {
+  const type = PROXY_TYPES.includes(config.type) ? config.type : "http";
+  const host = String(config.host || "").trim();
+  const portText = String(config.port || "").trim();
+
+  if (!host) {
+    throw new Error("请填写代理主机，例如 127.0.0.1");
+  }
+  if (host.includes("://") || /[\s/?#;]/.test(host)) {
+    throw new Error("代理主机只填主机名或 IP，不要带协议、路径或分号");
+  }
+  if (!/^[A-Za-z0-9._:\[\]-]+$/.test(host)) {
+    throw new Error("代理主机格式不正确");
+  }
+  if (!/^\d+$/.test(portText)) {
+    throw new Error("代理端口需为 1-65535 的整数");
+  }
+  const port = Number(portText);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("代理端口需为 1-65535 的整数");
+  }
+  return { type, host, port: String(port) };
+}
+
+function buildPacScript(config) {
+  const directiveMap = {
+    http: "PROXY",
+    https: "HTTPS",
+    socks4: "SOCKS4",
+    socks5: "SOCKS5",
+  };
+  const directive = directiveMap[config.type] || "PROXY";
+  const pacHost = config.host.includes(":") && !config.host.startsWith("[") ? `[${config.host}]` : config.host;
+  const proxy = `${directive} ${pacHost}:${config.port}`;
+
+  return [
+    `var GB_GEMINI_HOSTS = ${JSON.stringify(GEMINI_PROXY_HOSTS)};`,
+    "function gbHostMatches(host, rule) {",
+    "  host = String(host || '').toLowerCase();",
+    "  rule = String(rule || '').toLowerCase();",
+    "  var bare = rule.charAt(0) === '.' ? rule.slice(1) : rule;",
+    "  if (!bare) return false;",
+    "  return host === bare || (host.length > bare.length && host.slice(host.length - bare.length - 1) === '.' + bare);",
+    "}",
+    "function FindProxyForURL(url, host) {",
+    "  for (var i = 0; i < GB_GEMINI_HOSTS.length; i++) {",
+    "    if (gbHostMatches(host, GB_GEMINI_HOSTS[i])) return " + JSON.stringify(proxy) + ";",
+    "  }",
+    "  return 'DIRECT';",
+    "}",
+  ].join("\n");
+}
+
+async function clearExtensionProxy() {
+  try {
+    const current = await chrome.proxy.settings.get({ incognito: false });
+    if (current && current.levelOfControl === "controlled_by_this_extension") {
+      await chrome.proxy.settings.clear({ scope: "regular" });
+    }
+  } catch {
+    // 代理设置可能已被系统策略或其它扩展接管，关闭时尽力清理即可
+  }
+}
+
+async function applyProxyFromSettings() {
+  const cfg = await getProxySettings();
+  if (!cfg.enabled) {
+    await clearExtensionProxy();
+    proxyState = { applied: false, error: "" };
+    return { ok: true, applied: false };
+  }
+
+  let normalized;
+  try {
+    normalized = validateProxyConfig(cfg);
+  } catch (err) {
+    await clearExtensionProxy();
+    const error = err instanceof Error ? err.message : String(err);
+    proxyState = { applied: false, error };
+    return { ok: false, error };
+  }
+
+  try {
+    const current = await chrome.proxy.settings.get({ incognito: false });
+    if (current && current.levelOfControl === "not_controllable") {
+      throw new Error("Chrome 代理设置被系统策略锁定，扩展无法接管");
+    }
+    await chrome.proxy.settings.set({
+      value: {
+        mode: "pac_script",
+        pacScript: { data: buildPacScript(normalized) },
+      },
+      scope: "regular",
+    });
+    proxyState = { applied: true, error: "" };
+    return { ok: true, applied: true };
+  } catch (err) {
+    await clearExtensionProxy();
+    const error = err instanceof Error ? err.message : String(err);
+    proxyState = { applied: false, error };
+    return { ok: false, error };
+  }
+}
+
+function queueProxyApply() {
+  proxyApplyChain = proxyApplyChain.catch(() => {}).then(async () => {
+    try {
+      return await applyProxyFromSettings();
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      proxyState = { applied: false, error };
+      return { ok: false, error };
+    }
+  });
+  return proxyApplyChain;
 }
 
 function sendWs(payload) {
@@ -676,14 +823,63 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "POPUP_GET_STATUS") {
-    getSettings().then((settings) => {
+    (async () => {
+      await proxyApplyChain.catch(() => {});
+      const [settings, proxy] = await Promise.all([getSettings(), getProxySettings()]);
       sendResponse({
         state: connectionState,
         extensionId: chrome.runtime.id,
         hubWsUrl: settings.hubWsUrl,
         hasToken: Boolean(settings.token),
+        proxy: {
+          enabled: proxy.enabled,
+          type: proxy.type,
+          host: proxy.host,
+          port: proxy.port,
+          applied: proxyState.applied,
+          error: proxyState.error,
+        },
       });
-    });
+    })().catch((err) =>
+      sendResponse({
+        state: connectionState,
+        extensionId: chrome.runtime.id,
+        hubWsUrl: DEFAULT_HUB_WS,
+        hasToken: false,
+        proxy: {
+          enabled: false,
+          type: "http",
+          host: DEFAULT_PROXY_HOST,
+          port: "",
+          applied: false,
+          error: err instanceof Error ? err.message : String(err),
+        },
+      })
+    );
+    return true;
+  }
+
+  if (msg.type === "POPUP_SAVE_PROXY") {
+    (async () => {
+      const enabled = Boolean(msg.enabled);
+      let type = PROXY_TYPES.includes(msg.proxyType) ? msg.proxyType : "http";
+      let host = String(msg.host || "").trim();
+      let port = String(msg.port || "").trim();
+      if (enabled) {
+        const normalized = validateProxyConfig({ type, host, port });
+        type = normalized.type;
+        host = normalized.host;
+        port = normalized.port;
+      }
+      await chrome.storage.local.set({
+        proxyEnabled: enabled,
+        proxyType: type,
+        proxyHost: host,
+        proxyPort: port,
+      });
+      const res = await queueProxyApply();
+      sendResponse(res);
+    })().catch((err) => sendResponse({ ok: false, error: err instanceof Error ? err.message : String(err) }));
     return true;
   }
 
@@ -731,6 +927,13 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
-chrome.runtime.onInstalled.addListener(() => void connectHub());
-chrome.runtime.onStartup.addListener(() => void connectHub());
+chrome.runtime.onInstalled.addListener(() => {
+  void connectHub();
+  void queueProxyApply();
+});
+chrome.runtime.onStartup.addListener(() => {
+  void connectHub();
+  void queueProxyApply();
+});
 void connectHub();
+void queueProxyApply();

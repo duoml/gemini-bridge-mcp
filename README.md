@@ -8,6 +8,7 @@
 - **macOS / Windows 通用**：两端使用同一套代码，运行数据统一保存在 `~/.gemini-bridge/`。
 - **选择器可热修**：内置主流 Gemini 网页控件选择器（含“思考等级”二级子菜单）；网页改版时只需修改 `selectors.json`，不用改代码或重新编译。
 - **扩展端免打包**：Chrome 扩展使用原生 JS，修改后重新加载扩展即可生效。
+- **可选 Gemini 专属代理**：Chrome 扩展内置按域名分流的代理开关（HTTP / HTTPS / SOCKS5 / SOCKS4），仅 Gemini 网页及其必要 Google 域名走代理，其他网站直连；无需开启系统或全局代理。
 - **自动版本对齐与冷启动脚本**：MCP 端检测到空闲旧版 Hub 会自动平滑重启；同时提供跨平台 Hub 启停脚本，支持彻底退出后一键冷启动。
 
 ## 工作方式
@@ -53,7 +54,7 @@ gemini-bridge-mcp/
     ├── manifest.json
     ├── background.js         # WS 保活重连、专用标签页管理、MAIN 世界剪贴板拦截、白名单绑定
     ├── content.js            # 文件粘贴上传、状态机判稳、DOM 驱动与二级模式切换
-    ├── popup.html            # Token 填写、状态展示、Extension ID 一键绑定白名单
+    ├── popup.html            # Token 填写、可选代理设置、状态展示、Extension ID 一键绑定白名单
     └── popup.js
 ```
 
@@ -134,6 +135,21 @@ node scripts/hub.mjs status    # 等价于 npm run hub:status
 2. 点击“加载已解压的扩展程序”，选择本项目的 `extension/` 目录。
 3. 点击工具栏中的 Gemini Bridge 图标，把 `auth.json` 中的 `token` 粘贴到输入框，点击“保存并重连”。状态显示 `connected` 即配对成功。
 4. （推荐）配对成功后，在扩展弹窗中直接点击 **“绑定 ID 到白名单”**，自动将当前 Extension ID 写入 `~/.gemini-bridge/config.json` 的 `allowedExtensionIds`（也可手动编辑该文件）。
+
+#### 可选：为 Gemini 配置专属代理
+
+如果访问 Gemini 网页需要代理，但不想开启系统全局代理或 TUN：
+
+1. 在扩展弹窗底部勾选 **“启用代理”**，选择本地代理类型（HTTP / HTTPS / SOCKS5 / SOCKS4），填写本地代理主机和端口，点击 **“保存代理设置”**。
+2. 扩展会通过 Chrome 的 PAC 代理设置，只让 Gemini 相关域名走代理，包括 `gemini.google.com`、Google 登录、静态资源（`gstatic.com` / `googleusercontent.com`）及接口（`googleapis.com` 等）；其他网站保持直连。
+3. 关闭开关并保存后会清除扩展设置的代理，恢复 Chrome 默认/系统代理。
+
+注意：
+
+- 这是 Chrome 内的按域名分流，不是系统级代理；Chrome 关闭或扩展被禁用时不会生效。
+- 如果本地 VPN 客户端开启了全局 TUN/系统代理，仍可能接管全部流量；请关闭全局模式或 TUN，改用客户端提供的本地 HTTP / SOCKS 端口（例如 Clash 的 mixed-port）。
+- 仅支持无认证的本地代理端口；如果代理需要用户名密码，请使用客户端提供的无认证本地端口。
+- 开启后会接管当前 Chrome 配置的代理设置（非 Gemini 域名由 PAC 设为直连），若同时使用其他代理扩展可能发生冲突；不需要时请关闭此开关。
 
 ### 5. 接入 MCP 客户端（及可选配套 Skill）
 
@@ -334,6 +350,7 @@ Windows：
 ## 使用注意
 
 - **需要保持 Chrome 运行**：任务通过 Chrome 扩展执行。Chrome 关闭或扩展未连接时，任务会以 `EXTENSION_OFFLINE` 失败。
+- **代理只在 Chrome 内按域名生效**：扩展内置代理不使用系统全局代理，只对 Gemini 相关域名生效；修改代理配置后刷新 Gemini 标签页或重试任务即可。
 - **DOM 改版后的热修**：如果 Gemini 网页改版导致找不到输入框或按钮，在 Gemini 页面打开 DevTools 查看对应控件的新属性，修改 `~/.gemini-bridge/selectors.json` 即可，不需要改代码或重新编译。
 - **后台标签页节流**：Chrome 会把非激活标签页的定时器降频到约 1 秒一次，回复收尾可能多等 1–2 秒。如果开启了“内存节省程序”，建议把 `gemini.google.com` 加入白名单，避免专用标签页被休眠丢弃。
 - **文件上传兼容性**：不同版本的 Gemini 网页前端对粘贴上传文件的支持可能存在差异。如果附件没有挂上，把页面上传按钮或隐藏的 `input[type="file"]` 的选择器补进 `selectors.json` 的 `fileInput`。

@@ -3,13 +3,25 @@
 <head>
   <meta charset="utf-8" />
   <style>
-    body { width: 340px; font-family: system-ui, sans-serif; padding: 12px; font-size: 13px; }
+    body { width: 360px; font-family: system-ui, sans-serif; padding: 12px; font-size: 13px; }
     label { display: block; margin-top: 8px; font-weight: 600; }
-    input { width: 100%; box-sizing: border-box; padding: 6px; margin-top: 4px; font-family: monospace; }
+    input, select { width: 100%; box-sizing: border-box; padding: 6px; margin-top: 4px; font-family: monospace; }
+    select { font-family: system-ui, sans-serif; }
     .actions { display: flex; gap: 8px; margin-top: 10px; }
     button { padding: 6px 10px; cursor: pointer; }
     .status { padding: 6px 8px; border-radius: 4px; background: #f3f4f6; margin-bottom: 8px; }
     .mono { font-family: monospace; word-break: break-all; font-size: 12px; color: #374151; }
+    .section { margin-top: 14px; padding-top: 10px; border-top: 1px solid #e5e7eb; }
+    .section-title { font-weight: 700; margin-bottom: 2px; }
+    .hint { margin-top: 6px; font-size: 12px; color: #6b7280; line-height: 1.45; }
+    .check-label { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-weight: 600; }
+    .check-label input { width: auto; margin: 0; padding: 0; }
+    .proxy-grid { display: grid; grid-template-columns: 0.9fr 1.1fr 0.8fr; gap: 8px; }
+    .proxy-grid label { margin-top: 6px; }
+    .proxy-state { margin-top: 8px; font-size: 12px; color: #374151; }
+    .ok { color: #059669; }
+    .err { color: #dc2626; }
+    .muted { color: #6b7280; }
   </style>
 </head>
 <body>
@@ -28,6 +40,42 @@
     <button id="bindBtn" type="button">绑定 ID 到白名单</button>
   </div>
   <div id="tip" style="margin-top: 6px; color: #059669;"></div>
+
+  <div class="section">
+    <div class="section-title">Gemini 专属代理（可选）</div>
+    <label class="check-label" for="proxyEnabled">
+      <input id="proxyEnabled" type="checkbox" />
+      启用代理（仅 Gemini 相关域名走代理，其他网站直连）
+    </label>
+    <div class="proxy-grid">
+      <div>
+        <label for="proxyType">类型</label>
+        <select id="proxyType">
+          <option value="http">HTTP</option>
+          <option value="https">HTTPS</option>
+          <option value="socks5">SOCKS5</option>
+          <option value="socks4">SOCKS4</option>
+        </select>
+      </div>
+      <div>
+        <label for="proxyHost">主机</label>
+        <input id="proxyHost" type="text" value="127.0.0.1" placeholder="127.0.0.1" />
+      </div>
+      <div>
+        <label for="proxyPort">端口</label>
+        <input id="proxyPort" type="text" inputmode="numeric" placeholder="7890" />
+      </div>
+    </div>
+    <div class="hint">
+      仅对 Gemini 网页及其必要的 Google 登录、静态资源和 API 域名使用代理，其他浏览器流量保持直连。
+      只填本地代理端口，不需要开启系统或 Chrome 全局代理。仅支持无认证的本地代理。
+    </div>
+    <div class="actions">
+      <button id="saveProxyBtn" type="button">保存代理设置</button>
+    </div>
+    <div id="proxyTip" style="margin-top: 6px;"></div>
+    <div class="proxy-state">代理状态：<span id="proxyState">-</span></div>
+  </div>
   <script src="popup.js"></script>
 </body>
 </html>

@@ -3,7 +3,7 @@
   "name": "Gemini Bridge (Local MCP)",
   "version": "0.6.2",
   "description": "Connect local single-instance Gemini MCP Hub to Gemini web tab.",
-  "permissions": ["tabs", "scripting", "storage", "alarms"],
+  "permissions": ["tabs", "scripting", "storage", "alarms", "proxy"],
   "host_permissions": [
     "https://gemini.google.com/*",
     "http://127.0.0.1/*"
