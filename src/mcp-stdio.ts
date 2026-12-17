@@ -263,7 +263,7 @@ server.tool(
     save_raw_to: z
       .string()
       .optional()
-      .describe("可选：长回答完整 Markdown 原文直出落盘绝对路径（适用于设计方案、逆向分析、长报告等非单代码块内容）。不强加代码块协议，直接把完整回复原文写入该文件并仅返回简短回执与摘要预览"),
+      .describe("可选：长回答完整 Markdown 原文直出落盘绝对路径（适用于设计方案、逆向分析、长报告等非单代码块内容）。不强加代码块协议，直接把完整回复原文写入该文件并仅返回简短回执与带行号标题大纲；未传时超长回复也会自动落盘到 ~/.gemini-bridge/responses/"),
     save_dir: z
       .string()
       .optional()
@@ -400,7 +400,7 @@ server.tool(
     save_raw_to: z
       .string()
       .optional()
-      .describe("可选：长篇代码审查报告完整 Markdown 原文直出落盘绝对路径，由本地 MCP 直接写入该文件并仅返回简短回执与摘要预览"),
+      .describe("可选：长篇代码审查报告完整 Markdown 原文直出落盘绝对路径，由本地 MCP 直接写入该文件并仅返回简短回执与带行号标题大纲；未传时超长回复也会自动落盘到 ~/.gemini-bridge/responses/"),
   },
   async (
     {

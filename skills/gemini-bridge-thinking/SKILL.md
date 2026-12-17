@@ -6,53 +6,43 @@ disable-model-invocation: true
 
 # Gemini Bridge Offload Workflow
 
-The user explicitly invoked this skill. Offload reasoning, large-context ingestion, long-report direct-to-disk (`save_raw_to`), large-file code generation/rewrites (`save_to` / `save_dir`), and code review directly to Gemini Web via `gemini-bridge`, keeping local Antigravity focused on orchestration, path discovery, running commands/tests, and small surgical edits.
+Offload reasoning, large-context analysis, large-file codegen, and code review to Gemini Web via `gemini-bridge`; keep local work to orchestration, path discovery, build/test loops, and surgical edits (<~150 lines).
 
-## 1. Choose Entrypoint & Gather Paths (Zero Pre-Reading)
+## 1. Entrypoint & Inputs (Zero Pre-Reading)
 
-Pick the entry tool matching the request:
-- **Reasoning, design, debugging, or file/log analysis**: `gemini_ask`.
-  - **Long analysis/design/disassembly reports (>~100 lines or >3KB expected output)**: pass **`save_raw_to`** (e.g., an absolute path under `scratch/` or `evidence/`) so the full Markdown reply is written directly to disk and only a compact receipt + preview enters the main session—preventing context bloat and `/compact` churn. Omit `save_raw_to` only for short Q&A or when you explicitly need the full raw reply inline.
-- **Large code generation, new modules, or heavy existing-file edits (>~150 lines or >6KB, a multi-file subsystem, OR an existing large file requiring >2 segmented `read_file` calls / multi-round `edit_file`)**: **DEFAULT to `gemini_ask` with `save_to` (single absolute file path) or `save_dir` (absolute repo root directory for multi-file output)** rather than writing/rewriting large code locally with `write_file` or multi-round `edit_file`.
-  - **`save_dir` root & header discipline**: Always pass the **repository root** as `save_dir` (never a deep subdirectory like `src/game`) so `=== FILE: src/... ===` paths stay canonical and avoid double-nesting. Always include the current file (for rewrites) and any recently modified public/protocol headers in `files`—keep the prompt concise rather than hand-typing long prose specs. Keep cohesive modules/subsystems together rather than artificially micro-splitting them at the cost of code quality.
-- **Git code review**: `gemini_review` directly (skip reading `git diff` locally); pass `save_raw_to` when expecting a long multi-section review report. `git diff HEAD` omits untracked new files—pass newly created files via `extra_files`. If the diff exceeds ~150KB, split into 2 subsystem reviews rather than cherry-picking a few files and missing the most heavily edited entrypoints.
-- **Non-Git code review**: `gemini_ask` with modified file paths in `files`.
+- **Analysis, design, debugging**: `gemini_ask`. Omit `save_raw_to` for normal answers so they return inline (Hub auto-saves oversized replies `> autoSaveRawThresholdChars` to `~/.gemini-bridge/responses/` and returns a receipt with a line-numbered heading outline for targeted `read_file`). Pass `save_raw_to` when delivering a report to a specific path (e.g., under `scratch/` or `evidence/`).
+- **Large codegen / rewrites** (`>~150` lines, `>6KB`, multi-file, or existing files needing `>2` `read_file` / multi-round `edit_file` calls): use `gemini_ask` with `save_to` (single absolute file path) or `save_dir` (always the **repository root**, never a deep subdir). Include the target file and recently modified headers in `files`; keep cohesive modules together.
+- **Code review**: `gemini_review` directly without reading `git diff` locally (pass untracked files via `extra_files`; split into 2 subsystem reviews if diff exceeds `~150KB`). For non-Git workspaces, use `gemini_ask` with the modified file paths in `files`.
+- **Large local inputs** (`>~150` lines or `>10KB`): redirect verbose command output to a file (e.g., `scratch/`), discover exact **absolute paths** via metadata tools (`ls`, `find`/`glob`, `wc -l`, `rg -l`), and pass paths in `files`. Keep each `gemini_ask` batch around **`100–150KB`** (split larger inputs into topical batches on the same `conversation_url`). Pass explicit file paths for files under ignored dirs (`out/`, `dist/`).
 
-When local files or generated outputs (>~150 lines or >10KB, e.g., logs, traces, disassembly dumps) are needed:
-1. Redirect verbose command output to a file (e.g., under `scratch/`) instead of printing it into the main context.
-2. Discover exact **absolute paths** with lightweight metadata tools only (`ls`, `find`/`glob`, `wc -l`, `rg -l`)—pass paths directly to `files` rather than calling `read_file` repeatedly on large files.
-3. Respect bundle limits & sweet spot: `gemini_ask` hard-caps `files` at `512KB` total (and fails fast with `BUNDLE_TRUNCATED` by default unless `allow_truncated=true`); `gemini_review` caps diff at `512KB` and `extra_files` at `300KB`. **Keep each `gemini_ask` batch around `100–150KB`** (split larger inputs into topical batches on the same `conversation_url` rather than pushing near `200KB+`, which slows down Gemini Web and increases stall/upload-failure risk). Directory walks auto-skip `.git`, `node_modules`, `dist`, `build`, `out`, symlinks, binaries, and secret filenames—pass exact file paths if you need files under `out/` or `dist/`.
+## 2. Mode & Prompt
 
-## 2. Set Mode & Prompt Discipline
+Always set `mode` explicitly (schema defaults to `"current"`):
+- `mode="thinking"`: initial analysis, architecture, debugging/reverse engineering, escalations, and final reviews.
+- `mode="pro"`: straightforward `save_to`/`save_dir` codegen and structured extraction once interfaces are settled.
+- `mode="fast"` or `"current"`: quick follow-ups in an existing thread.
 
-Always set `mode` explicitly—the tool schema defaults `mode` to `"current"`, which inherits whatever tier is left active in the browser:
-- **`mode="thinking"`** (default for initial offload, design, debugging, escalation, and final review): deep reasoning, architecture trade-offs, debugging/reverse engineering, high-risk reviews, and algorithmically tricky modules.
-- **`mode="pro"`**: **preferred for straightforward `save_to` / `save_dir` code-generation batches and structured extraction/mapping batches once interfaces or patterns are settled** (cuts deep-thinking lead time, reduces `gemini_poll` rounds, and preserves 5h Thinking quota).
-- **`mode="fast"`** or **`"current"`**: quick follow-ups or clarifications in an existing thread (`"current"` skips dropdown switching).
+Send the real first batch directly—skip dummy warm-up turns (`"READY"` / `"OK"`).
 
-**Never send dummy warm-up prompts** (e.g., `"Reply ONLY: READY"` or `"OK"`) before starting a new thread—it wastes Thinking quota and creates extra failure surface; send the real first batch directly (the extension already prepares a clean `/app` session via SPA).
-
-Append a compact evidence rule to `prompt` when analyzing files or making design/debug calls (omit when using `save_to` / `save_dir`, which automatically appends the code-output protocol; when using `save_raw_to`, tailor conciseness to the target report rather than suppressing needed details):
+For inline analysis/design/debug calls (omit for `save_to` / `save_dir` / `save_raw_to`), append:
 > "Be concise and actionable: state conclusions, root causes, exact file paths/changes, and edge-case risks. Base all deductions strictly on the attached files—do not guess missing constants, offsets, or behavior; list any missing files/ranges needed next. Avoid filler and large raw code quotes."
 
-## 3. Poll, Verify & Handle Interrupts
+## 3. Poll, Verify & Cancel
 
-1. **Segmented polling**: Always pass `wait_seconds=165` on both `gemini_ask` and `gemini_poll` (returns immediately once ready; Hub caps finishing grace at 170s, keeping a 10s safety buffer below Antigravity's verified 180s hard MCP tool timeout). Avoid shortening `wait_seconds` to `20–60s`—every extra poll replays the entire main-session history. Keep waiting via polling instead of submitting duplicate jobs or reading files locally.
-2. **Verify `[mode: ...]`**: Check the `[mode: ...]` header on polled/completed output. If `mode="thinking"` was requested but the header is missing (e.g., legacy `[channel: ...]`) or shows a lower tier (`Fast`, `Low`, `低`, `Medium`, `中`), stop and alert the user instead of relying on degraded output.
-3. **Verify `[bundled: ...]` & `[saved: ...]`**: If `BUNDLE_TRUNCATED` is returned or `skipped` lists unexpected files, split `files` into `100–150KB` topical batches on the same `conversation_url`. On `save_to`/`save_raw_to`/`save_dir`, check for `PARTIAL_WRITE_TRUNCATED` or `WARNING:` in the receipt and regenerate any missing/truncated files before building.
-4. **Cancel when needed**: If the user asks to stop, the prompt went off-track, or `progress_stale` exceeds `~60s` / progress stalls outside active thinking, call `gemini_cancel(job_id=...)` (with `clear_queue=true` if queued jobs are backed up).
+- **Poll at `wait_seconds=165`**: keep the default `165` on `gemini_ask` and `gemini_poll` (never shorten to `20–60s` or submit duplicate jobs while waiting).
+- **Verify `[mode: ...]`**: if `mode="thinking"` was requested but `[mode: ...]` is missing or shows a lower tier (`Fast`, `Low`, `低`, `Medium`, `中`), stop and alert the user.
+- **Verify `[saved: ...]`**: on `save_to` / `save_raw_to` / `save_dir`, check for `PARTIAL_WRITE_TRUNCATED` or `WARNING:` and regenerate missing/truncated files before building.
+- **Cancel**: call `gemini_cancel(job_id=...)` (with `clear_queue=true` if queued jobs backed up) when the user asks to stop, output goes off-track, or `progress_stale` exceeds `~60s` outside active thinking.
 
-## 4. Sustain Multi-Stage Continuity & Thread Rotation
+## 4. Continuity, Local Loop & Review
 
-- **Thread reuse & rotation threshold**: Record `conversation_url` in your task notes so it survives compaction, and reuse it across related design/codegen/review turns. **Rotate to a fresh thread** (omit `conversation_url`, attaching only the latest stable headers + a concise 5–10 line state summary) once a thread accumulates **~6–8 heavy turns** or **>=2 large `save_to`/`save_dir` batches (>120KB cumulative output)**—avoid over-rotating every 3–4 turns when context is still healthy, and never start a new thread with a dummy warm-up turn.
-- **Mid-task escalation**: When local work produces new large artifacts (>~150 lines or >10KB) or hits a non-trivial blocker / failed hypothesis, pass those paths to `gemini_ask(mode="thinking", conversation_url=..., files=[...])`.
-- **Code generation vs local execution**: Offload new modules, full-file rewrites, and heavy edits to existing large files (>~150 lines changed or >2 segmented `read_file` calls) via `gemini_ask(..., save_to=... | save_dir=...)`; then build/test locally and fix minor compiler/test mismatches with targeted `edit_file`. Never ask Gemini Web to dump large code into chat only to re-type it locally, and never burn >5K local output tokens doing multi-round `edit_file` rewrites on large files. Keep small surgical patches (<~150 lines) and mechanical build/test loops local.
-- **Final review**: Before final sign-off on non-trivial or multi-file edits, run `gemini_review(mode="thinking", conversation_url=...)` (passing untracked files in `extra_files`; or `gemini_ask` with actual modified file paths for non-Git workspaces—never replace source attachments with a hand-written summary). If P0/P1 fixes trigger substantial follow-up edits, run a quick verification review on the changed files.
+- **Reuse & rotate threads**: record `conversation_url` in task notes and reuse it across related turns. Start a fresh thread (attach stable headers + a 5–10 line state summary) after **`~6–8` heavy turns** or **`>=2` large `save_to`/`save_dir` batches (`>120KB`)**.
+- **Mid-task escalation**: when local work yields new large artifacts or hits a non-trivial blocker / failed hypothesis, pass those paths to `gemini_ask(mode="thinking", conversation_url=..., files=[...])`.
+- **After codegen**: build and test locally right away; fix minor compiler/test mismatches with targeted `edit_file` instead of re-reading or re-typing generated files.
+- **Final review**: before signing off on non-trivial edits, run `gemini_review(mode="thinking", conversation_url=...)` (or `gemini_ask` with modified files for non-Git repos); run a quick re-review if P0/P1 fixes require substantial edits.
 
 ## 5. Error Handling
 
-- On `STREAM_STALLED`, `NO_GENERATION_STARTED`, or `EMPTY_RESPONSE_STALLED`: check whether `STREAM_STALLED` preserved a `.partial.md` file on disk first; retry once with a smaller batch (`<=120KB`) or a fresh thread (omit `conversation_url` if the existing thread is very long); if it fails again, run `gemini_health` and report to the user.
-- On `MODEL_QUOTA_EXHAUSTED`: **do not retry** before the reset timestamp shown in the error; report the reset time to the user and ask whether to switch to `mode="pro"` / `"fast"` or pause.
-- On `ATTACHMENT_UPLOAD_FAILED` or `ATTACHMENT_UPLOAD_TIMEOUT`: the extension has already cleaned up leftover chips and retried with backoff (commonly caused by transient Gemini `ProcessFile` proxy/network errors). Run `gemini_health` once and report the exact error to the user (suggesting a proxy check or splitting `files` to `<=100KB`).
-- On `EXTENSION_OFFLINE`, `LOGIN_REQUIRED`, `SELECTOR_MISS_*`, `SEND_FAILED`, `TAB_LOAD_TIMEOUT`, `PAGE_STILL_GENERATING`, or `GENERATION_TIMEOUT`: run `gemini_health` once and report the exact error to the user rather than silently falling back to bulk local reads.
-- On `MODEL_OPTION_NOT_FOUND` or `SELECTOR_MISS_MODEL_*`: report the exact scanned menu items from the error and ask the user whether to proceed with `mode="current"` or update `~/.gemini-bridge/selectors.json`.
+- **`STREAM_STALLED` / `NO_GENERATION_STARTED` / `EMPTY_RESPONSE_STALLED`**: check for a saved `.partial.md` first; retry once with a smaller batch (`<=120KB`) or a fresh thread; if it fails again, run `gemini_health` and report to the user.
+- **`MODEL_QUOTA_EXHAUSTED` / `MODEL_OPTION_NOT_FOUND` / `SELECTOR_MISS_MODEL_*`**: do not retry; report the reset time or scanned menu items and ask the user how to proceed.
+- **Other extension/web/upload errors** (`ATTACHMENT_UPLOAD_*`, `EXTENSION_OFFLINE`, `LOGIN_REQUIRED`, `SELECTOR_MISS_*`, `SEND_FAILED`, `TAB_LOAD_TIMEOUT`, `PAGE_STILL_GENERATING`, `GENERATION_TIMEOUT`): run `gemini_health` once and report the exact error rather than falling back to bulk local reads.

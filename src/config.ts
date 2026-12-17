@@ -5,6 +5,7 @@ import path from "node:path";
 
 export const BRIDGE_VERSION = "0.6.3";
 export const BRIDGE_DIR = path.join(os.homedir(), ".gemini-bridge");
+export const RESPONSES_DIR = path.join(BRIDGE_DIR, "responses");
 export const CONFIG_PATH = path.join(BRIDGE_DIR, "config.json");
 export const AUTH_PATH = path.join(BRIDGE_DIR, "auth.json");
 export const SELECTORS_PATH = path.join(BRIDGE_DIR, "selectors.json");
@@ -21,6 +22,7 @@ export interface BridgeConfig {
   streamStallTimeoutMs: number;
   idleShutdownMs: number;
   finishingGraceSeconds: number;
+  autoSaveRawThresholdChars: number;
 }
 
 export interface SelectorsConfig {
@@ -49,6 +51,7 @@ const DEFAULT_CONFIG: BridgeConfig = {
   streamStallTimeoutMs: 120_000, // 正文开始流式输出后连续停滞超过 120 秒自动中止并报错
   idleShutdownMs: 0, // 0 表示不自动空闲退出；可设为正毫秒数（如 1800000）启用空闲自退
   finishingGraceSeconds: 15, // wait_seconds 到点但处于收尾阶段（如 extracting_markdown）时的额外宽限秒数
+  autoSaveRawThresholdChars: 10_000, // 未传落盘参数时超过该字符数自动落盘并仅返回回执；0 强制全量落盘，-1 关闭
 };
 
 export const DEFAULT_SELECTORS: SelectorsConfig = {

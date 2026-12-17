@@ -226,11 +226,49 @@ export function buildDirectOutputInstruction(target: OutputTarget): string {
   ].join("\n");
 }
 
-function buildRawPreview(markdown: string, maxChars = 700): string {
-  const trimmed = markdown.trim();
-  if (!trimmed) return "";
-  if (trimmed.length <= maxChars) return trimmed;
-  return `${trimmed.slice(0, maxChars)}\n... [truncated; full ${trimmed.length} chars saved on disk]`;
+export function buildMarkdownOutline(markdown: string, maxHeadings = 20, maxChars = 800): string {
+  const normalized = (markdown || "").replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  const fenceBlocks = parseAllFenceBlocks(lines);
+  const inFence = new Set<number>();
+  for (const b of fenceBlocks) {
+    for (let idx = b.startLine; idx <= b.endLine; idx++) inFence.add(idx);
+  }
+
+  const headings: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (inFence.has(i)) continue;
+    const m = lines[i].match(/^\s{0,3}(#{1,6})\s+(.+?)\s*#*$/);
+    if (!m) continue;
+    const hashes = m[1];
+    const cleanTitle = m[2].replace(/\s+/g, " ").trim();
+    if (!cleanTitle) continue;
+    const title = cleanTitle.length > 60 ? `${cleanTitle.slice(0, 59)}…` : cleanTitle;
+    headings.push(`L${i + 1} ${hashes} ${title}`);
+  }
+
+  if (headings.length === 0) return "";
+
+  const sep = " | ";
+  const kept: string[] = [];
+  let usedChars = 0;
+  for (let i = 0; i < headings.length && kept.length < maxHeadings; i++) {
+    const item = headings[i];
+    const addLen = (kept.length > 0 ? sep.length : 0) + item.length;
+    if (kept.length > 0 && usedChars + addLen > maxChars) break;
+    kept.push(item);
+    usedChars += addLen;
+  }
+
+  const omitted = headings.length - kept.length;
+  return omitted > 0 ? `${kept.join(sep)}${sep}...(+${omitted} more)` : kept.join(sep);
+}
+
+export function buildAutoRawResponsePath(responsesDir: string, jobId: string, now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const ts = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  const shortId = (jobId || "job").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 8) || "job";
+  return path.join(responsesDir, `${ts}-${shortId}.md`);
 }
 
 export function materializePartialOutput(
@@ -287,11 +325,11 @@ export function materializeOutput(markdown: string, target: OutputTarget): Mater
     savedFiles.push(info);
     const kb = (info.bytes / 1024).toFixed(1);
     const savedSummary = `[saved: 1 raw file -> ${info.path} (${info.lines} lines, ${kb}KB, ${info.action})]`;
-    const preview = buildRawPreview(normalized);
+    const outline = buildMarkdownOutline(normalized);
     const bodyParts = [
       `已由 MCP 将完整 Markdown 原文直接落盘（未全量回传主会话）：`,
       `- \`${info.path}\`（${info.lines} 行，${kb}KB，${info.action}）`,
-      ...(preview ? ["", "### 内容摘要预览", preview] : []),
+      ...(outline ? [`标题大纲：${outline}`] : []),
     ];
 
     return {

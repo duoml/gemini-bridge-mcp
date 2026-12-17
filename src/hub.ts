@@ -9,9 +9,15 @@ import {
   loadConfig,
   loadSelectors,
   ModelMode,
+  RESPONSES_DIR,
   saveConfig,
 } from "./config.js";
-import { materializeOutput, materializePartialOutput, OutputTarget } from "./output-writer.js";
+import {
+  buildAutoRawResponsePath,
+  materializeOutput,
+  materializePartialOutput,
+  OutputTarget,
+} from "./output-writer.js";
 
 const DEFAULT_WAIT_SECONDS = 165;
 const MAX_WAIT_SECONDS = 600;
@@ -503,9 +509,20 @@ async function processQueue(): Promise<void> {
         lastWebFinishAt = Date.now();
         if (job.status === "running") {
           job.rawResponseChars = res.markdown.length;
-          if (job.outputTarget) {
+          let effectiveTarget = job.outputTarget;
+          if (!effectiveTarget && res.markdown.trim().length > 0) {
+            const postCfg = loadConfig();
+            const threshold = postCfg.autoSaveRawThresholdChars;
+            if (typeof threshold === "number" && threshold >= 0 && res.markdown.length > threshold) {
+              effectiveTarget = {
+                kind: "raw_file",
+                filePath: buildAutoRawResponsePath(RESPONSES_DIR, job.id),
+              };
+            }
+          }
+          if (effectiveTarget) {
             transitionJobPhase(job, "materializing");
-            const mat = materializeOutput(res.markdown, job.outputTarget);
+            const mat = materializeOutput(res.markdown, effectiveTarget);
             job.markdown = mat.compactMarkdown;
             job.savedSummary = mat.savedSummary;
             job.savedFilesCount = mat.savedFiles.length;
@@ -613,6 +630,7 @@ const server = http.createServer(async (req, res) => {
       defaultTaskTimeoutSeconds: Math.round(freshCfg.taskTimeoutMs / 1000),
       streamStallTimeoutSeconds: Math.round(freshCfg.streamStallTimeoutMs / 1000),
       finishingGraceSeconds: Math.max(0, Math.min(freshCfg.finishingGraceSeconds ?? 15, 25)),
+      autoSaveRawThresholdChars: freshCfg.autoSaveRawThresholdChars,
       idleShutdownSeconds: Math.round((freshCfg.idleShutdownMs || 0) / 1000),
     });
     return;

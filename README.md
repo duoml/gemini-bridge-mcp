@@ -219,7 +219,7 @@ Windows：
 | `wait_seconds` | 否 | 本次同步等待的秒数，范围 5–600，默认 165（收到回复立即返回）。超时后转为异步任务 |
 | `timeout_seconds` | 否 | 任务的总超时上限，范围 60–1800，默认 900 秒（15 分钟） |
 | `save_to` | 否 | 单文件代码直出落盘绝对路径（强制单代码块协议，直接写入目标源码文件并仅返回回执） |
-| `save_raw_to` | 否 | 长回答完整 Markdown 原文直出落盘绝对路径（不加代码块约束，直接把完整分析/报告写入该文件并仅返回回执与预览） |
+| `save_raw_to` | 否 | 长回答完整 Markdown 原文直出落盘绝对路径（不加代码块约束，直接把完整分析/报告写入该文件并仅返回回执与带行号标题大纲；未传时超长回复由 Hub 自动落盘到 `~/.gemini-bridge/responses/`） |
 | `save_dir` | 否 | 多文件代码直出落盘根目录绝对路径（附加 `=== FILE: ... ===` 协议，校验路径后批量落盘） |
 
 `thinking`、`pro` 和 `fast` 三种模式已内置默认选择器与关键词（兼容 Gemini 一级模型菜单及“思考等级”二级子菜单）；如果遇到账号 UI 差异，可通过 `~/.gemini-bridge/selectors.json` 热修。
@@ -236,7 +236,7 @@ Windows：
 | `conversation_url` | 否 | 要复用的讨论对话 URL |
 | `wait_seconds` | 否 | 本次同步等待的秒数，范围 5–600，默认 165（收到回复立即返回）。超时后转为异步任务 |
 | `timeout_seconds` | 否 | 任务的总超时上限，范围 60–1800，默认 900 秒 |
-| `save_raw_to` | 否 | 长篇代码审查报告完整 Markdown 原文直出落盘绝对路径（仅返回简短回执与摘要预览） |
+| `save_raw_to` | 否 | 长篇代码审查报告完整 Markdown 原文直出落盘绝对路径（仅返回简短回执与带行号标题大纲；未传时超长报告由 Hub 自动落盘） |
 
 没有检测到 diff 时，`gemini_review` 会直接返回“未检测到 git diff 变更，无需审查”。单个 diff 超过 512 KB 时会自动按行安全截断，并在返回的 `[bundled: diff: ...]` 摘要中标注 `(truncated)`。
 
@@ -275,6 +275,7 @@ Windows：
 | `currentRunningJobId` | 正在执行的任务 ID，没有时为 `null` |
 | `queueLength` | 正在排队等待的任务数 |
 | `defaultTaskTimeoutSeconds` | 任务的默认超时上限（秒） |
+| `autoSaveRawThresholdChars` | 未传落盘参数时的自动落盘字符阈值（`0` 全量强制，`-1` 关闭） |
 | `idleShutdownSeconds` | 空闲自动退出时长（秒，`0` 表示关闭） |
 
 ## 配置说明
@@ -289,6 +290,7 @@ Windows：
   "allowedExtensionIds": [],
   "minIntervalMs": 3000,
   "taskTimeoutMs": 900000,
+  "autoSaveRawThresholdChars": 10000,
   "idleShutdownMs": 0
 }
 ```
@@ -299,6 +301,7 @@ Windows：
 | `allowedExtensionIds` | 允许连接 Hub 的 Chrome 扩展 ID，留空表示不校验扩展 ID；可在扩展弹窗中一键绑定 |
 | `minIntervalMs` | 两次网页请求之间的最小间隔，用于降低网页端风控的触发概率 |
 | `taskTimeoutMs` | 任务的默认超时上限（毫秒），默认 `900000`（15 分钟）。单个任务可以通过 `timeout_seconds` 参数覆盖 |
+| `autoSaveRawThresholdChars` | 未传 `save_to` / `save_dir` / `save_raw_to` 时，回复超过该字符数由 Hub 自动落盘至 `~/.gemini-bridge/responses/` 并仅返回路径与带行号标题大纲；默认 `10000`，设为 `0` 表示强制所有回答落盘，设为 `-1` 关闭自动落盘 |
 | `idleShutdownMs` | 空闲自动退出时长（毫秒），默认 `0`（不自动退出）。设为正数（例如 `1800000`）时，Hub 在无 HTTP 活动且队列为空超过该时长后会自动退出，下次调用 MCP 时再自动冷启动 |
 
 已有的 `config.json` 中缺少新增字段时，会自动回退到默认值。
