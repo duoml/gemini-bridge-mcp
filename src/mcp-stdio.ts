@@ -207,7 +207,7 @@ function formatJobOutput(data: Record<string, unknown>, extraNote?: string): str
   if (errText.startsWith("ATTACHMENT_UPLOAD_FAILED") || errText.startsWith("ATTACHMENT_UPLOAD_TIMEOUT")) {
     hint = "\n提示：扩展已自动清理残留并重试上传仍失败（常见于 Gemini ProcessFile 代理/网络瞬断），建议检查代理或将单批 files 拆小至 <=100KB 后重试。";
   } else if (errText.startsWith("MODEL_QUOTA_EXHAUSTED")) {
-    hint = "\n提示：网页端当前模式的订阅配额已耗尽，请勿在重置时间前重复重试；可征求用户确认后改用 mode=\"pro\" / \"fast\" 或暂停等待重置。";
+    hint = "\n提示：网页端当前模式的订阅配额已耗尽，任务快照已记录到 ~/.gemini-bridge/quota-pending/（索引：quota-pending.jsonl）。请勿在重置时间前重复重试；可待额度恢复后按记录续接，或征求用户确认后改用 mode=\"pro\" / \"fast\"。";
   } else if (errText.startsWith("TAB_LOAD_TIMEOUT")) {
     hint = "\n提示：页面加载超时且已标记下次自动重置标签页，可检查代理连通性后重试。";
   } else if (errText.startsWith("SEND_FAILED")) {

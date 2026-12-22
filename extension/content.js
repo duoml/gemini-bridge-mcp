@@ -375,6 +375,13 @@ async function switchModelMode(targetMode, selectors, task, allowFollowUpSubmenu
   const keywords = selectors.modelKeywords?.[targetMode];
   const submenuKeywords = selectors.modelSubmenuKeywords?.[targetMode] || [];
   const fallbackKeywords = selectors.modelFallbackKeywords?.[targetMode] || [];
+  const requiredKeywords = Array.isArray(selectors.modelRequiredKeywords?.[targetMode])
+    ? selectors.modelRequiredKeywords[targetMode]
+    : targetMode === "thinking"
+      ? ["Neon"]
+      : [];
+  const matchesRequiredModel = (label) =>
+    requiredKeywords.length === 0 || matchesKeywords(label, requiredKeywords);
   if ((!keywords || keywords.length === 0) && submenuKeywords.length === 0 && fallbackKeywords.length === 0) {
     throw new Error(`UNKNOWN_MODE_KEYWORDS: selectors.json 中未配置 mode="${targetMode}" 的匹配关键词`);
   }
@@ -398,7 +405,7 @@ async function switchModelMode(targetMode, selectors, task, allowFollowUpSubmenu
     );
   }
 
-  if (matchesKeywords(currentLabel, keywords)) {
+  if (matchesKeywords(currentLabel, keywords) && matchesRequiredModel(currentLabel)) {
     return currentLabel;
   }
 
@@ -435,16 +442,22 @@ async function switchModelMode(targetMode, selectors, task, allowFollowUpSubmenu
   });
 
   const leafOptions = visibleOptions.filter((el) => !isSubmenuTrigger(el, getOptionFullText(el)));
+  const currentHasRequiredModel = matchesRequiredModel(currentLabel);
+  const requiredLeafOptions =
+    requiredKeywords.length > 0
+      ? leafOptions.filter((el) => matchesKeywords(getOptionFullText(el), requiredKeywords))
+      : leafOptions;
 
-  // 1. 优先匹配非子菜单入口的叶子选项；若存在“思考等级”子菜单，顶层仅匹配标题避免描述文案截胡
-  let matched = findBestMatchingOption(leafOptions, keywords, {
+  // 1. 优先匹配满足 requiredKeywords 的非子菜单叶子选项；若存在“思考等级”子菜单，顶层仅匹配标题避免描述文案截胡
+  let matched = findBestMatchingOption(requiredLeafOptions, keywords, {
     allowFullTextFallback: !submenuTrigger,
   });
   let viaSubmenu = false;
 
-  // 2. 若无直接叶子项命中，但存在 "思考等级 / Thinking level" 子菜单入口，则展开子菜单继续匹配
+  // 2. 仅当当前模型已满足 requiredKeywords（例如 thinking 模式下已是 Neon）时，才展开 "思考等级 / Thinking level" 子菜单切换档位，
+  //    避免额度快耗尽网页端自动切到氦/Hydrogen 等轻量模型后误把 "氦 高" / "Hydrogen 高" 当成 thinking 成功
   let subDiscovered = [];
-  if (!matched && submenuTrigger instanceof HTMLElement) {
+  if (!matched && currentHasRequiredModel && submenuTrigger instanceof HTMLElement) {
     const beforeSet = new Set([...baselineOptions, ...visibleOptions]);
     submenuTrigger.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
     submenuTrigger.click();
@@ -480,11 +493,21 @@ async function switchModelMode(targetMode, selectors, task, allowFollowUpSubmenu
   }
 
   let matchedViaFallback = false;
-  // 3. 仅在无“思考等级”子菜单时先尝试匹配 Gemini 4 顶层兜底档位（如 4 Carbon / 4 Hydrogen / 4 Neon），避免高思考限额文案内阻断降级模式
-  if (!matched && !submenuTrigger && fallbackKeywords.length > 0) {
-    matched = findBestMatchingOption(leafOptions, fallbackKeywords, {
-      allowFullTextFallback: true,
-    });
+  // 3. 在无“思考等级”子菜单、或当前模型不满足 requiredKeywords（需先从轻量模型切回 Neon）时，
+  //    先匹配顶层兜底档位（优先包含 requiredKeywords 的选项，如 "更深入的分析 Neon" / "4 Neon"），跳过明确提示限额耗尽的项
+  if (!matched && (!submenuTrigger || !currentHasRequiredModel) && fallbackKeywords.length > 0) {
+    const eligibleFallbackLeaves = leafOptions.filter((el) => !QUOTA_EXHAUSTED_RE.test(getOptionFullText(el)));
+    const eligibleRequiredLeaves = requiredLeafOptions.filter((el) => !QUOTA_EXHAUSTED_RE.test(getOptionFullText(el)));
+    if (requiredKeywords.length > 0) {
+      matched = findBestMatchingOption(eligibleRequiredLeaves, fallbackKeywords, {
+        allowFullTextFallback: true,
+      });
+    }
+    if (!matched) {
+      matched = findBestMatchingOption(eligibleFallbackLeaves, fallbackKeywords, {
+        allowFullTextFallback: true,
+      });
+    }
     if (matched) matchedViaFallback = true;
   }
 
@@ -492,7 +515,10 @@ async function switchModelMode(targetMode, selectors, task, allowFollowUpSubmenu
   const quotaHitForTarget = topDiscovered.some(
     (t) =>
       QUOTA_EXHAUSTED_RE.test(t) &&
-      (matchesKeywords(t, keywords) || matchesKeywords(t, fallbackKeywords) || targetMode === "thinking")
+      (matchesKeywords(t, keywords) ||
+        matchesKeywords(t, fallbackKeywords) ||
+        matchesKeywords(t, requiredKeywords) ||
+        targetMode === "thinking")
   );
   if (!matched && quotaHitForTarget) {
     await closeOverlayMenu(task);
@@ -504,8 +530,12 @@ async function switchModelMode(targetMode, selectors, task, allowFollowUpSubmenu
   if (!matched) {
     await closeOverlayMenu(task);
     const subNote = subDiscovered.length > 0 ? `；子菜单可见项: [${subDiscovered.join(" | ")}]` : "";
+    const reqNote =
+      !currentHasRequiredModel && requiredKeywords.length > 0
+        ? `（要求模型匹配 ${requiredKeywords.join("/")}，当前为 "${currentLabel || "unknown"}"）`
+        : "";
     throw new Error(
-      `MODEL_OPTION_NOT_FOUND: 未找到匹配 mode="${targetMode}"（关键词: ${(keywords || []).join("/")}）的可用选项。当前菜单可见项: [${topDiscovered.join(" | ")}]${subNote}`
+      `MODEL_OPTION_NOT_FOUND: 未找到匹配 mode="${targetMode}"（关键词: ${(keywords || []).join("/")}）的可用选项${reqNote}。当前菜单可见项: [${topDiscovered.join(" | ")}]${subNote}`
     );
   }
 
@@ -547,23 +577,42 @@ async function switchModelMode(targetMode, selectors, task, allowFollowUpSubmenu
     matchedViaFallback &&
     allowFollowUpSubmenu &&
     afterLabel &&
+    matchesRequiredModel(afterLabel) &&
     !matchesKeywords(afterLabel, keywords)
   ) {
     await cancellableSleep(250, task);
     try {
       return await switchModelMode(targetMode, selectors, task, false);
     } catch (err) {
-      if (task?.aborted || (err instanceof Error && err.message === "CANCELLED_BY_USER")) {
+      if (
+        task?.aborted ||
+        (err instanceof Error &&
+          (err.message === "CANCELLED_BY_USER" || err.message.startsWith("MODEL_QUOTA_EXHAUSTED")))
+      ) {
         throw err;
       }
       return afterLabel;
     }
   }
 
-  if (viaSubmenu && afterLabel && !afterLabel.toLowerCase().includes(chosenPrimary.toLowerCase())) {
-    return `${afterLabel} (${chosenPrimary})`;
+  const finalLabel =
+    viaSubmenu && afterLabel && !afterLabel.toLowerCase().includes(chosenPrimary.toLowerCase())
+      ? `${afterLabel} (${chosenPrimary})`
+      : afterLabel || chosenPrimary;
+
+  // 最终校验：严禁 thinking 模式在网页端自动回退/滞留在轻量模型（如 氦 / Hydrogen / Carbon / 自动）上继续发送
+  if (!matchesRequiredModel(finalLabel)) {
+    if (quotaHitForTarget || QUOTA_EXHAUSTED_RE.test(finalLabel)) {
+      throw new Error(
+        `MODEL_QUOTA_EXHAUSTED: 网页端 mode="${targetMode}" 切换后仍为 "${finalLabel}"（要求匹配 ${requiredKeywords.join("/")}）。当前菜单可见项: [${topDiscovered.join(" | ")}]`
+      );
+    }
+    throw new Error(
+      `MODEL_OPTION_NOT_FOUND: mode="${targetMode}" 要求模型匹配 [${requiredKeywords.join("/")}]，但切换后仍为 "${finalLabel}"（可能因额度接近耗尽被网页端自动切换到轻量模型）。当前菜单可见项: [${topDiscovered.join(" | ")}]`
+    );
   }
-  return afterLabel || chosenPrimary;
+
+  return finalLabel;
 }
 
 const BUILTIN_ATTACHMENT_CHIP_SELECTORS = [
@@ -1239,12 +1288,48 @@ function triggerSend(textbox, selectors, { preferEnter = false, usePointerEvents
   if (!preferEnter) {
     const sendBtn = findEnabledSendButton(selectors, textbox);
     if (sendBtn && sendBtn instanceof HTMLElement) {
-      sendBtn.focus();
       if (usePointerEvents) {
-        sendBtn.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true }));
-        sendBtn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
-        sendBtn.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, cancelable: true }));
-        sendBtn.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+        let clientX = 0;
+        let clientY = 0;
+        let clickTarget = sendBtn;
+        try {
+          const rect = sendBtn.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {
+            clientX = rect.left + rect.width / 2;
+            clientY = rect.top + rect.height / 2;
+            if (typeof document.elementFromPoint === "function") {
+              const hit = document.elementFromPoint(clientX, clientY);
+              if (hit instanceof HTMLElement && sendBtn.contains(hit)) {
+                clickTarget = hit;
+              }
+            }
+          }
+        } catch {
+          // 忽略坐标探测异常，回退到按钮本身
+        }
+        const pointerBase = {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          clientX,
+          clientY,
+          button: 0,
+          pointerId: 1,
+          pointerType: "mouse",
+          isPrimary: true,
+        };
+        const mouseBase = {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          clientX,
+          clientY,
+          button: 0,
+        };
+        clickTarget.dispatchEvent(new PointerEvent("pointerdown", { ...pointerBase, buttons: 1 }));
+        clickTarget.dispatchEvent(new MouseEvent("mousedown", { ...mouseBase, buttons: 1 }));
+        clickTarget.dispatchEvent(new PointerEvent("pointerup", { ...pointerBase, buttons: 0 }));
+        clickTarget.dispatchEvent(new MouseEvent("mouseup", { ...mouseBase, buttons: 0 }));
       }
       sendBtn.click();
       return true;
@@ -1253,11 +1338,24 @@ function triggerSend(textbox, selectors, { preferEnter = false, usePointerEvents
   const liveBox = textbox && textbox.isConnected ? textbox : queryFirst(selectors.textbox);
   if (liveBox && liveBox instanceof HTMLElement) {
     liveBox.focus();
+    try {
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(liveBox);
+        range.collapse(false);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } catch {
+      // 忽略选区折叠异常
+    }
     const keyInit = {
       key: "Enter",
       code: "Enter",
       keyCode: 13,
       which: 13,
+      view: window,
       bubbles: true,
       cancelable: true,
     };
@@ -1328,11 +1426,13 @@ async function clickSendAndVerify(textbox, selectors, beforeResponseCount, task,
   let nudgedTab = false;
   let nudgedState = "none";
   let nudgedPrevTabId = null;
+  let stoppedDueToOcclusion = false;
   let retriedPointerClick = false;
   let retriedEnter = false;
   let retriedLateClick = false;
   let checks = 0;
   const maxVerifyMs = hasAttachment ? 14000 : 10000;
+  const occludedWaitMs = hasAttachment ? 4500 : 3000;
   const isSubmissionInFlight = (allowDisabledDebounce = false) => {
     if (isMessageSent(textbox, selectors, beforeUserCount, beforeResponseCount)) return true;
     const curBtn = findComposerSendButton(textbox, selectors);
@@ -1381,30 +1481,39 @@ async function clickSendAndVerify(textbox, selectors, beforeResponseCount, task,
       }
 
       const postNudgeElapsed = Date.now() - verifyStart;
-      if (!retriedPointerClick && (postNudgeElapsed >= 2200 || checks === 4)) {
-        retriedPointerClick = true;
-        if (!isSubmissionInFlight(true)) {
-          triggerSend(textbox, selectors, { preferEnter: false, usePointerEvents: true });
+      // 窗口本身处于隐藏/遮挡态（nudge=already_active 或切 active 后仍为 hidden）时停止所有重试，避免盲目连点 4 次重复消耗配额
+      if (nudgedTab && document.visibilityState === "hidden") {
+        stoppedDueToOcclusion = true;
+        if (postNudgeElapsed >= occludedWaitMs) {
+          break;
         }
-      } else if (!retriedEnter && (postNudgeElapsed >= 4500 || checks === 6)) {
-        retriedEnter = true;
-        await closeOverlayMenu(task);
-        if (!isSubmissionInFlight(false)) {
-          triggerSend(textbox, selectors, { preferEnter: true });
-        }
-      } else if (!retriedLateClick && postNudgeElapsed >= 6500) {
-        retriedLateClick = true;
-        await closeOverlayMenu(task);
-        if (!isSubmissionInFlight(false)) {
-          const freshBox = textbox && textbox.isConnected ? textbox : queryFirst(selectors.textbox);
-          if (freshBox && freshBox instanceof HTMLElement) {
-            freshBox.focus();
-            freshBox.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "" }));
-            await cancellableSleep(150, task);
+      } else {
+        stoppedDueToOcclusion = false;
+        if (nudgedTab && !retriedPointerClick && (postNudgeElapsed >= 2200 || checks === 4)) {
+          retriedPointerClick = true;
+          if (!isSubmissionInFlight(true)) {
+            triggerSend(textbox, selectors, { preferEnter: false, usePointerEvents: true });
           }
-          assertNotAborted(task);
+        } else if (nudgedTab && !retriedEnter && (postNudgeElapsed >= 4500 || checks === 6)) {
+          retriedEnter = true;
+          await closeOverlayMenu(task);
           if (!isSubmissionInFlight(false)) {
-            triggerSend(freshBox || textbox, selectors, { preferEnter: false, usePointerEvents: true });
+            triggerSend(textbox, selectors, { preferEnter: true });
+          }
+        } else if (nudgedTab && !retriedLateClick && postNudgeElapsed >= 6500) {
+          retriedLateClick = true;
+          await closeOverlayMenu(task);
+          if (!isSubmissionInFlight(false)) {
+            const freshBox = textbox && textbox.isConnected ? textbox : queryFirst(selectors.textbox);
+            if (freshBox && freshBox instanceof HTMLElement) {
+              freshBox.focus();
+              freshBox.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "" }));
+              await cancellableSleep(150, task);
+            }
+            assertNotAborted(task);
+            if (!isSubmissionInFlight(false)) {
+              triggerSend(freshBox || textbox, selectors, { preferEnter: false, usePointerEvents: true });
+            }
           }
         }
       }
@@ -1424,9 +1533,15 @@ async function clickSendAndVerify(textbox, selectors, beforeResponseCount, task,
     }
   }
 
+  const nowUserCount = queryFirstGroup(selectors.userQuery || []).length;
+  const nowRespCount = queryFirstGroup(selectors.responseContainer).length;
+  const hasStop = Boolean(findVisibleStopButton(selectors));
   const composerSend = findComposerSendButton(textbox, selectors);
   const liveBox = textbox && textbox.isConnected ? textbox : queryFirst(selectors.textbox);
   const boxLen = liveBox ? normalizeText(liveBox.innerText || liveBox.textContent || "").length : -1;
+  if (nowUserCount > beforeUserCount || nowRespCount > beforeResponseCount || hasStop || boxLen === 0) {
+    return;
+  }
   const overlays = document.querySelectorAll(
     ".cdk-overlay-backdrop.cdk-overlay-backdrop-showing, .cdk-overlay-pane .mat-mdc-menu-panel, .cdk-overlay-pane [role='menu']"
   ).length;
@@ -1462,8 +1577,27 @@ async function clickSendAndVerify(textbox, selectors, beforeResponseCount, task,
     composerRoot
   );
   const hasSpinner = Boolean(spinner && isVisible(spinner) && !isInsideChatHistory(spinner));
+
+  // 确认超时后立即清空输入框和残留附件芯片，防止被节流的点击/输入回调在报错后滞后补发
+  let composerCleared = false;
+  try {
+    const boxOk = clearTextboxDraft(liveBox);
+    const chipSelectors = getMergedChipSelectors(selectors);
+    if (countVisibleComposerChips(composerRoot, chipSelectors) > 0) {
+      await clearComposerAttachments(composerRoot, selectors, 0, null);
+    }
+    composerCleared = boxOk && countVisibleComposerChips(composerRoot, chipSelectors) === 0;
+  } catch {
+    composerCleared = false;
+  }
+
+  const isHiddenStop = stoppedDueToOcclusion && document.visibilityState === "hidden";
+  const failHeadline = isHiddenStop
+    ? "SEND_FAILED: Chrome 窗口当前处于隐藏/被遮挡状态，已停止重复重试以避免多次发送（该消息可能已发出，刷新页面后可见）；请避免完全遮挡 Chrome 或设置 WindowOcclusionEnabled=0 并重启 Chrome"
+    : "SEND_FAILED: 未检测到消息成功发出";
+
   throw new Error(
-    `SEND_FAILED: 未检测到消息成功发出（boxLen=${boxLen}, sendBtn=${describeButton(composerSend)}, overlays=${overlays}, dlg=${dialogs}, spinner=${hasSpinner ? 1 : 0}, root=${rootTag}, cls=${sendFullCls}, hit=${hitTag}, vis=${vis}, nudge=${nudgedState}）`
+    `${failHeadline}（boxLen=${boxLen}, u=${nowUserCount}/${beforeUserCount}, r=${nowRespCount}/${beforeResponseCount}, stop=${hasStop ? 1 : 0}, cleared=${composerCleared ? 1 : 0}, sendBtn=${describeButton(composerSend)}, overlays=${overlays}, dlg=${dialogs}, spinner=${hasSpinner ? 1 : 0}, root=${rootTag}, cls=${sendFullCls}, hit=${hitTag}, vis=${vis}, nudge=${nudgedState}）`
   );
 }
 

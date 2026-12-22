@@ -6,6 +6,8 @@ import path from "node:path";
 export const BRIDGE_VERSION = "0.6.3";
 export const BRIDGE_DIR = path.join(os.homedir(), ".gemini-bridge");
 export const RESPONSES_DIR = path.join(BRIDGE_DIR, "responses");
+export const QUOTA_PENDING_DIR = path.join(BRIDGE_DIR, "quota-pending");
+export const QUOTA_PENDING_INDEX_PATH = path.join(BRIDGE_DIR, "quota-pending.jsonl");
 export const CONFIG_PATH = path.join(BRIDGE_DIR, "config.json");
 export const AUTH_PATH = path.join(BRIDGE_DIR, "auth.json");
 export const SELECTORS_PATH = path.join(BRIDGE_DIR, "selectors.json");
@@ -41,6 +43,7 @@ export interface SelectorsConfig {
   modelKeywords: Record<Exclude<ModelMode, "current">, string[]>;
   modelSubmenuKeywords: Record<Exclude<ModelMode, "current">, string[]>;
   modelFallbackKeywords: Record<Exclude<ModelMode, "current">, string[]>;
+  modelRequiredKeywords: Record<Exclude<ModelMode, "current">, string[]>;
 }
 
 const DEFAULT_CONFIG: BridgeConfig = {
@@ -162,6 +165,11 @@ export const DEFAULT_SELECTORS: SelectorsConfig = {
     pro: ["更深入的分析", "4 Neon", "代码和复杂工作", "4 Carbon"],
     fast: ["日常帮助", "4 Hydrogen", "快速"],
   },
+  modelRequiredKeywords: {
+    thinking: ["Neon"],
+    pro: [],
+    fast: [],
+  },
 };
 
 export function ensureBridgeDir(): void {
@@ -256,6 +264,7 @@ export function loadSelectors(): SelectorsConfig {
       modelKeywords: { ...DEFAULT_SELECTORS.modelKeywords },
       modelSubmenuKeywords: { ...DEFAULT_SELECTORS.modelSubmenuKeywords },
       modelFallbackKeywords: { ...DEFAULT_SELECTORS.modelFallbackKeywords },
+      modelRequiredKeywords: { ...DEFAULT_SELECTORS.modelRequiredKeywords },
     };
   }
   try {
@@ -299,6 +308,14 @@ export function loadSelectors(): SelectorsConfig {
         pro: mergeUnique(raw.modelFallbackKeywords?.pro, DEFAULT_SELECTORS.modelFallbackKeywords.pro),
         fast: mergeUnique(raw.modelFallbackKeywords?.fast, DEFAULT_SELECTORS.modelFallbackKeywords.fast),
       },
+      modelRequiredKeywords: {
+        thinking: mergeUnique(
+          raw.modelRequiredKeywords?.thinking,
+          DEFAULT_SELECTORS.modelRequiredKeywords.thinking
+        ),
+        pro: mergeUnique(raw.modelRequiredKeywords?.pro, DEFAULT_SELECTORS.modelRequiredKeywords.pro),
+        fast: mergeUnique(raw.modelRequiredKeywords?.fast, DEFAULT_SELECTORS.modelRequiredKeywords.fast),
+      },
     };
   } catch {
     return {
@@ -306,6 +323,7 @@ export function loadSelectors(): SelectorsConfig {
       modelKeywords: { ...DEFAULT_SELECTORS.modelKeywords },
       modelSubmenuKeywords: { ...DEFAULT_SELECTORS.modelSubmenuKeywords },
       modelFallbackKeywords: { ...DEFAULT_SELECTORS.modelFallbackKeywords },
+      modelRequiredKeywords: { ...DEFAULT_SELECTORS.modelRequiredKeywords },
     };
   }
 }

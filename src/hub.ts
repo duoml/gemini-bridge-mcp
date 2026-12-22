@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import { WebSocketServer, WebSocket, RawData } from "ws";
 import {
   appendMetricsRecord,
@@ -9,6 +11,8 @@ import {
   loadConfig,
   loadSelectors,
   ModelMode,
+  QUOTA_PENDING_DIR,
+  QUOTA_PENDING_INDEX_PATH,
   RESPONSES_DIR,
   saveConfig,
 } from "./config.js";
@@ -152,6 +156,60 @@ function notifyWaiters(job: JobRecord): void {
 function releaseJobPayloadMemory(job: JobRecord): void {
   job.bundleText = undefined;
   job.prompt = "";
+}
+
+function extractQuotaResetHint(errMsg: string): string | null {
+  const m = errMsg.match(
+    /(?:用量限额重置时间|限额重置时间|usage\s*limit\s*reset|limit\s*resets)[：:\s]*([^|\]\r\n]+)/i
+  );
+  return m && m[1] ? m[1].trim() : null;
+}
+
+function saveQuotaPendingJob(
+  job: JobRecord,
+  errMsg: string
+): { payloadPath: string; resetHint: string | null } | null {
+  try {
+    fs.mkdirSync(QUOTA_PENDING_DIR, { recursive: true });
+    const savedAt = new Date().toISOString();
+    const resetHint = extractQuotaResetHint(errMsg);
+    const payloadPath = path.join(QUOTA_PENDING_DIR, `${job.id}.json`);
+    const payload = {
+      jobId: job.id,
+      savedAt,
+      resetHint,
+      error: errMsg,
+      requestedMode: job.requestedMode,
+      conversationUrl: job.conversationUrl || null,
+      prompt: job.prompt,
+      bundleName: job.bundleName || null,
+      bundleText: job.bundleText ?? null,
+      bundleSummary: job.bundleSummary || null,
+      bundleBytes: job.bundleBytes,
+      outputTarget: job.outputTarget || null,
+      timeoutSeconds: Math.round(job.timeoutMs / 1000),
+    };
+    fs.writeFileSync(payloadPath, JSON.stringify(payload, null, 2), "utf8");
+
+    const indexRecord = {
+      ts: savedAt,
+      jobId: job.id,
+      requestedMode: job.requestedMode,
+      resetHint,
+      conversationUrl: job.conversationUrl || null,
+      promptChars: job.promptChars,
+      promptPreview: job.prompt.slice(0, 120).replace(/\s+/g, " ").trim(),
+      bundleBytes: job.bundleBytes,
+      bundleSummary: job.bundleSummary || null,
+      outputTarget: job.outputTarget || null,
+      payloadPath,
+      error: errMsg,
+    };
+    fs.appendFileSync(QUOTA_PENDING_INDEX_PATH, `${JSON.stringify(indexRecord)}\n`, "utf8");
+    return { payloadPath, resetHint };
+  } catch {
+    return null;
+  }
 }
 
 function extractBasePhase(phase: string): string {
@@ -545,6 +603,12 @@ async function processQueue(): Promise<void> {
           job.phase = "failed";
           job.status = "failed";
           let errMsg = err instanceof Error ? err.message : String(err);
+          if (errMsg.startsWith("MODEL_QUOTA_EXHAUSTED")) {
+            const saved = saveQuotaPendingJob(job, errMsg);
+            if (saved) {
+              errMsg += `\n已记录待恢复任务至：${saved.payloadPath}${saved.resetHint ? `（限额重置参考：${saved.resetHint}）` : ""}`;
+            }
+          }
           const partialMd = err instanceof ExtensionTaskError ? err.partialMarkdown : undefined;
           if (partialMd && partialMd.trim().length >= 200) {
             job.rawResponseChars = partialMd.length;
